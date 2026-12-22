@@ -71,10 +71,15 @@ class StrategyCore:
         self._ema_fast_hist: deque[float] = deque(maxlen=ic.slope_lookback + 1)
         self._ind_closes: deque[float] = deque(maxlen=self.config.sell_delay.fast_rise_bars + 1)
         self._spread_obs: deque[tuple[datetime, float]] = deque()
+        self._spread_sum: float = 0.0
         self._recent_fill_ts: deque[datetime] = deque()
         self._recent_entry_ts: deque[datetime] = deque()
-        # 快速行情重挂保护状态
+        # 快速行情重挂保护状态（用单调队列 O(1) 维护滑动窗口最高/最低价，避免高频 tick 下 O(N) 扫描打满 CPU）
         self._price_window: deque[tuple[datetime, float]] = deque()
+        self._price_max_dq: deque[tuple[int, float]] = deque()
+        self._price_min_dq: deque[tuple[int, float]] = deque()
+        self._price_seq: int = 0
+        self._price_head_seq: int = 0
         self._guard_active: bool = False
         self._guard_dir: int = 0
         self._guard_extreme: float | None = None
@@ -138,17 +143,33 @@ class StrategyCore:
         self._events = []
         return events
 
+    def _prune_spread_obs(self, now: datetime) -> None:
+        window_start = now - timedelta(minutes=self.config.grid.avg_spread_window_minutes)
+        while self._spread_obs and self._spread_obs[0][0] <= window_start:
+            _, old_s = self._spread_obs.popleft()
+            self._spread_sum -= old_s
+        if not self._spread_obs:
+            self._spread_sum = 0.0
+
     def observe_spread(self, ts: datetime, spread: float) -> None:
         if spread > 0:
             self._spread_obs.append((ts, spread))
+            self._spread_sum += spread
+            self._prune_spread_obs(ts)
 
     def avg_spread(self, now: datetime) -> float:
-        window_start = now - timedelta(minutes=self.config.grid.avg_spread_window_minutes)
-        values = [s for ts, s in self._spread_obs if ts > window_start]
-        if values:
-            return sum(values) / len(values)
+        self._prune_spread_obs(now)
+        if self._spread_obs:
+            return max(0.0, self._spread_sum) / len(self._spread_obs)
         price = float(self.last_ref_price or 0)
         return self.config.grid.backtest_spread_bps / 10000.0 * price
+
+    def reset_price_window(self) -> None:
+        """Clear fast-move sliding window and its O(1) monotonic extremum deques."""
+        self._price_window.clear()
+        self._price_max_dq.clear()
+        self._price_min_dq.clear()
+        self._price_head_seq = self._price_seq
 
     def _fill_timestamps(self, now: datetime) -> list[datetime]:
         cfg = self.config.fill_rate
@@ -552,17 +573,39 @@ class StrategyCore:
         self, ts: datetime, price: float, high: float | None, low: float | None
     ) -> None:
         cfg = self.config.execution
-        self._price_window.append((ts, price))
+        window = self._price_window
+        max_dq = self._price_max_dq
+        min_dq = self._price_min_dq
+        if not window:
+            max_dq.clear()
+            min_dq.clear()
+            self._price_head_seq = self._price_seq
+
+        seq = self._price_seq
+        self._price_seq += 1
+        window.append((ts, price))
+        while max_dq and max_dq[-1][1] <= price:
+            max_dq.pop()
+        max_dq.append((seq, price))
+        while min_dq and min_dq[-1][1] >= price:
+            min_dq.pop()
+        min_dq.append((seq, price))
+
         if cfg.fast_move_lookback_sec > 0:
             cutoff = ts - timedelta(seconds=cfg.fast_move_lookback_sec)
-            while len(self._price_window) > 1 and self._price_window[0][0] < cutoff:
-                self._price_window.popleft()
+            while len(window) > 1 and window[0][0] < cutoff:
+                window.popleft()
+                self._price_head_seq += 1
+            head_seq = self._price_head_seq
+            while max_dq and max_dq[0][0] < head_seq:
+                max_dq.popleft()
+            while min_dq and min_dq[0][0] < head_seq:
+                min_dq.popleft()
         if not cfg.fast_move_guard:
             return
-        window = self._price_window
         ref = window[0][1] if len(window) > 1 else price
-        hi = high if high is not None else max(p for _, p in window)
-        lo = low if low is not None else min(p for _, p in window)
+        hi = high if high is not None else max_dq[0][1]
+        lo = low if low is not None else min_dq[0][1]
         rise = (hi / ref - 1.0) if ref > 0 else 0.0
         drop = (1.0 - lo / ref) if ref > 0 else 0.0
 

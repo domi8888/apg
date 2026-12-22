@@ -15,7 +15,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
@@ -148,8 +148,10 @@ def fetch_account_margin(
                 continue
             total = Decimal(str(total_raw)) if total_raw is not None else Decimal(str(avail_raw))
             avail = Decimal(str(avail_raw))
+            if not (total.is_finite() and avail.is_finite()):
+                continue
             return {"available_balance": avail, "total_margin_balance": total}
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, InvalidOperation):
             continue
     return None
 

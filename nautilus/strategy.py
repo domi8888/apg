@@ -31,6 +31,7 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.events import (
     OrderAccepted,
     OrderCanceled,
+    OrderDenied,
     OrderExpired,
     OrderFilled,
     OrderRejected,
@@ -115,6 +116,10 @@ class APGNautilusStrategy(Strategy):
         self._last_bid1: Decimal | None = None
         self._last_ask1: Decimal | None = None
         self._last_price: Decimal | None = None
+        self._last_quote_bid_f: float | None = None
+        self._last_quote_ask_f: float | None = None
+        self._last_spread_sample_ns: int = 0
+        self._last_quote_price_ns: int = 0
         self._reconcile_ok: bool = True
         self._pause_buy: bool = False
         self._status: str = "STARTING"
@@ -132,12 +137,20 @@ class APGNautilusStrategy(Strategy):
         self._exchange_margin_cache: dict[str, Decimal] | None = None
         self._exchange_margin_cache_ts: float = 0.0
         self._exchange_margin_refresh_sec: float = 10.0
+        self._exchange_margin_stale_sec: float = 120.0
+        self._exchange_margin_fail_count: int = 0
+        self._exchange_margin_last_warn_ts: float = 0.0
+        self._exchange_margin_last_stale_ts: float = 0.0
         self._exchange_margin_lock = threading.Lock()
         self._exchange_margin_stop = threading.Event()
         self._exchange_margin_thread: threading.Thread | None = None
         self._cycle_running: bool = False
         self._cycle_again: bool = False
+        self._pending_cycle_now: datetime | None = None
         self._pending_submit_slots: dict[str, str] = {}
+        self._pending_submit_ts: dict[str, float] = {}
+        self._pending_submit_qty: dict[str, Decimal] = {}
+        self._pending_submit_ttl_sec: float = 30.0
         self._quote_currency = Currency.from_str(self.apg_config.instrument.quote_currency)
 
     # ------------------------------------------------------------------ lifecycle
@@ -158,8 +171,8 @@ class APGNautilusStrategy(Strategy):
         # Persist active config and restore prior open lots + anchor if restarting
         self.store.save_config(self.apg_config.strategy_id, self.apg_config.model_dump(mode="json"))
         self._refresh_control(initial=True)
-        if self.apg_config.instrument.margin_mode == "cross":
-            self._refresh_exchange_margin_once()
+        if self.apg_config.instrument.margin_mode == "cross" and self._loop is not None:
+            self._refresh_exchange_margin_once(timeout_sec=3.0)
             self._start_exchange_margin_thread()
 
         saved_lots = self.store.load_lots()
@@ -734,7 +747,7 @@ class APGNautilusStrategy(Strategy):
     def _finalize_warmup(self) -> None:
         # Reset stateful rate/guard windows polluted by historical bar replay
         self.core.fill_rate.reset()
-        self.core._price_window.clear()
+        self.core.reset_price_window()
         self.core._last_delta_update_ts = None
         # Discard historical events so they don't pollute strategy_events/actions.jsonl
         self.core.drain_events()
@@ -771,18 +784,41 @@ class APGNautilusStrategy(Strategy):
             self._feed_indicator_bar(data, is_history=True)
 
     def on_quote_tick(self, tick: QuoteTick) -> None:
-        bid = Decimal(str(tick.bid_price))
-        ask = Decimal(str(tick.ask_price))
-        self._last_bid1 = bid
-        self._last_ask1 = ask
-        mid = (bid + ask) / Decimal("2")
-        self._last_price = mid
-        ts = _ns_to_dt(tick.ts_event)
-        spread = float(ask - bid)
-        if spread > 0:
+        bid_obj = tick.bid_price
+        ask_obj = tick.ask_price
+        bid_f = bid_obj.as_double() if hasattr(bid_obj, "as_double") else float(bid_obj)
+        ask_f = ask_obj.as_double() if hasattr(ask_obj, "as_double") else float(ask_obj)
+        ts_ns = tick.ts_event
+        price_changed = (bid_f != self._last_quote_bid_f) or (ask_f != self._last_quote_ask_f)
+        ts: datetime | None = None
+
+        if price_changed:
+            self._last_quote_bid_f = bid_f
+            self._last_quote_ask_f = ask_f
+            bid = Decimal(str(bid_obj))
+            ask = Decimal(str(ask_obj))
+            self._last_bid1 = bid
+            self._last_ask1 = ask
+            self._last_price = (bid + ask) / Decimal("2")
+
+        spread = ask_f - bid_f
+        if spread > 0.0 and (
+            self._last_spread_sample_ns == 0 or (ts_ns - self._last_spread_sample_ns) >= 1_000_000_000
+        ):
+            ts = _ns_to_dt(ts_ns)
+            self._last_spread_sample_ns = ts_ns
             self.core.observe_spread(ts, spread)
+
         if self.core.warmup_ready and not self._replaying_history and not self._stopping:
-            self.core.on_price(ts, float(mid))
+            if (
+                price_changed
+                or self._last_quote_price_ns == 0
+                or (ts_ns - self._last_quote_price_ns) >= 1_000_000_000
+            ):
+                if ts is None:
+                    ts = _ns_to_dt(ts_ns)
+                self._last_quote_price_ns = ts_ns
+                self.core.on_price(ts, (bid_f + ask_f) * 0.5)
 
     def on_bar(self, bar: NTBar) -> None:
         # BacktestEngine does not serve request_bars callbacks; clear replay gate on first live bar
@@ -1093,9 +1129,43 @@ class APGNautilusStrategy(Strategy):
         self._drain_core_events()
         # Only re-sync orders when actively running (never submit new orders during stop/replay)
         if not self._stopping and not self._replaying_history and self.core.warmup_ready:
-            self._step_cycle(ts)
+            self._schedule_resync(ts)
         else:
             self._publish_snapshot()
+
+    def on_order_denied(self, event: OrderDenied) -> None:
+        coid = event.client_order_id.value
+        self._release_pending_submit(coid)
+        ts = _ns_to_dt(event.ts_event)
+        meta = self._order_meta.pop(coid, None) or {}
+        key = self._slot_key_from_meta(meta)
+        backoff_sec = 0
+        fail_count = 0
+        if key:
+            prev_cnt, _ = self._reject_backoff.get(key, (0, ts))
+            fail_count = prev_cnt + 1
+            backoff_sec = min(60, 2 ** fail_count)
+            self._reject_backoff[key] = (fail_count, ts + timedelta(seconds=backoff_sec))
+            self._last_modify_ts[key] = ts
+        if not self._store_closed:
+            self.store.update_order_status(coid, "DENIED", updated_at=ts)
+            self.store.commit()
+        self.publisher.append_action(
+            "order_denied",
+            {
+                "client_order_id": coid,
+                "slot": key,
+                "reason": str(event.reason),
+                "fail_count": fail_count,
+                "backoff_sec": backoff_sec,
+            },
+        )
+        try:
+            self.log.warning(
+                f"OrderDenied coid={coid} slot={key} reason={event.reason} backoff={backoff_sec}s"
+            )
+        except Exception:
+            pass
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         coid = event.client_order_id.value
@@ -1175,21 +1245,45 @@ class APGNautilusStrategy(Strategy):
         avg = cost / qty if qty > 0 else Decimal("0")
         return qty, avg
 
-    def _refresh_exchange_margin_once(self) -> dict[str, Decimal] | None:
+    def _refresh_exchange_margin_once(self, *, timeout_sec: float = 5.0) -> dict[str, Decimal] | None:
         """同步拉取一次账户级保证金（只应在 on_start 或后台线程调用，不能在行情/订单回调里阻塞）。"""
         if self.apg_config.instrument.margin_mode != "cross":
             return None
-        data = fetch_account_margin(env_name=self._env_name, timeout_sec=5.0)
+        err_msg: str | None = None
+        try:
+            data = fetch_account_margin(env_name=self._env_name, timeout_sec=timeout_sec)
+        except Exception as exc:  # noqa: BLE001
+            data = None
+            err_msg = str(exc)
+        now_mono = time.monotonic()
         if data is not None:
             with self._exchange_margin_lock:
                 self._exchange_margin_cache = data
-                self._exchange_margin_cache_ts = time.monotonic()
-        return data
+                self._exchange_margin_cache_ts = now_mono
+                self._exchange_margin_fail_count = 0
+            return data
+
+        should_warn = False
+        fail_cnt = 0
+        with self._exchange_margin_lock:
+            self._exchange_margin_fail_count += 1
+            fail_cnt = self._exchange_margin_fail_count
+            if fail_cnt == 1 or (now_mono - self._exchange_margin_last_warn_ts) >= 60.0:
+                self._exchange_margin_last_warn_ts = now_mono
+                should_warn = True
+        if should_warn:
+            try:
+                self.log.warning(
+                    f"Exchange account margin REST refresh failed (consecutive={fail_cnt}, err={err_msg or 'none'})"
+                )
+            except Exception:
+                pass
+        return None
 
     def _exchange_margin_loop(self) -> None:
         while not self._exchange_margin_stop.wait(self._exchange_margin_refresh_sec):
             try:
-                self._refresh_exchange_margin_once()
+                self._refresh_exchange_margin_once(timeout_sec=5.0)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1204,11 +1298,33 @@ class APGNautilusStrategy(Strategy):
         thread.start()
 
     def _exchange_margin_from_rest(self) -> dict[str, Decimal] | None:
-        """只读后台线程缓存的账户级保证金，不阻塞 Nautilus 事件循环。"""
+        """只读后台线程缓存的账户级保证金，不阻塞 Nautilus 事件循环；超时未刷新则 fail-safe 退回。"""
         if self.apg_config.instrument.margin_mode != "cross":
             return None
         with self._exchange_margin_lock:
-            return self._exchange_margin_cache
+            cache = self._exchange_margin_cache
+            cache_ts = self._exchange_margin_cache_ts
+            fail_cnt = self._exchange_margin_fail_count
+        if cache is None:
+            return None
+        now_mono = time.monotonic()
+        if cache_ts > 0.0 and (now_mono - cache_ts) > self._exchange_margin_stale_sec:
+            age = round(now_mono - cache_ts, 1)
+            if (now_mono - self._exchange_margin_last_stale_ts) >= 60.0:
+                self._exchange_margin_last_stale_ts = now_mono
+                self.publisher.append_action(
+                    "exchange_margin_stale",
+                    {"age_sec": age, "stale_limit_sec": self._exchange_margin_stale_sec, "fail_count": fail_cnt},
+                )
+                try:
+                    self.log.warning(
+                        f"Exchange account margin cache stale ({age}s > {self._exchange_margin_stale_sec}s, "
+                        f"consecutive_failures={fail_cnt}); falling back to Nautilus balance"
+                    )
+                except Exception:
+                    pass
+            return None
+        return cache
 
     def _exchange_account_balances(self) -> tuple[Decimal | None, Decimal | None]:
         """Read live total wallet & free margin (Multi-Assets cross uses account-level REST margin)."""
@@ -1287,16 +1403,29 @@ class APGNautilusStrategy(Strategy):
             return
         if self._cycle_running:
             self._cycle_again = True
+            self._pending_cycle_now = now
             return
         self._cycle_running = True
+        max_passes = 4
+        deferred_now: datetime | None = None
         try:
-            while True:
+            cur_now = now
+            for _ in range(max_passes):
                 self._cycle_again = False
-                self._step_cycle_inner(now)
+                self._pending_cycle_now = None
+                self._step_cycle_inner(cur_now)
                 if not self._cycle_again or self._stopping or self._replaying_history:
                     break
+                cur_now = self._pending_cycle_now or cur_now
+            else:
+                if self._cycle_again and not self._stopping and not self._replaying_history:
+                    deferred_now = self._pending_cycle_now or cur_now
+                    self._cycle_again = False
+                    self._pending_cycle_now = None
         finally:
             self._cycle_running = False
+        if deferred_now is not None and self._loop is not None and not self._loop.is_closed():
+            self._schedule_resync(deferred_now)
 
     def _step_cycle_inner(self, now: datetime) -> None:
         if self._stopping or self._replaying_history:
@@ -1340,9 +1469,11 @@ class APGNautilusStrategy(Strategy):
         desired_entries = [i for i in intents if i.kind is OrderKind.ENTRY]
         desired_exits = [i for i in intents if i.kind is OrderKind.EXIT]
 
+        inflight_entry_lvls, inflight_exit_keys, inflight_sell_qty = self._collect_inflight_and_prune_pending()
+
         # ---- Entries keyed by level (2-phase cancel-then-wait: never overlap PENDING_CANCEL + new order)
         existing_entries: dict[int, list[Any]] = {}
-        pending_entry_lvls: set[int] = set()
+        pending_entry_lvls: set[int] = set(inflight_entry_lvls)
         for o in open_orders:
             if o.side != OrderSide.BUY or o.is_reduce_only:
                 continue
@@ -1359,9 +1490,6 @@ class APGNautilusStrategy(Strategy):
                 existing_entries.setdefault(int(lvl), []).append(o)
             else:
                 self.cancel_order(o)
-        for slot in list(self._pending_submit_slots.values()):
-            if slot.startswith("E:"):
-                pending_entry_lvls.add(int(slot[2:]))
 
         desired_lvls = {i.level for i in desired_entries if i.level is not None}
         for lvl, orders in existing_entries.items():
@@ -1417,7 +1545,7 @@ class APGNautilusStrategy(Strategy):
             return tuple(i.lot_ids) if i.lot_ids else (i.lot_id or "",)
 
         existing_exits: dict[tuple[str, ...], list[Any]] = {}
-        pending_exit_keys: set[tuple[str, ...]] = set()
+        pending_exit_keys: set[tuple[str, ...]] = set(inflight_exit_keys)
         unmapped_exits: list[Any] = []
         for o in open_orders:
             if o.side != OrderSide.SELL:
@@ -1435,10 +1563,6 @@ class APGNautilusStrategy(Strategy):
                 existing_exits.setdefault(tuple(lids), []).append(o)
             else:
                 unmapped_exits.append(o)
-        for slot in list(self._pending_submit_slots.values()):
-            if slot.startswith("X:"):
-                raw = slot[2:]
-                pending_exit_keys.add(tuple(raw.split(",")) if raw else ())
 
         # Adopt reconciled tagless SELL orders (e.g. after restart) by matching (price, leaves_qty)
         for o in unmapped_exits:
@@ -1477,7 +1601,7 @@ class APGNautilusStrategy(Strategy):
         existing_sell_qty = sum(
             (Decimal(str(o.leaves_qty)) for k, os_ in existing_exits.items() if k in desired_keys for o in os_),
             Decimal("0"),
-        )
+        ) + inflight_sell_qty
         remaining_sellable = max(Decimal("0"), ex_pos_qty - existing_sell_qty)
 
         for intent in desired_exits:
@@ -1527,8 +1651,82 @@ class APGNautilusStrategy(Strategy):
             self._submit_limit(intent, px, now)
             remaining_sellable -= intent.qty
 
+    def _collect_inflight_and_prune_pending(
+        self,
+    ) -> tuple[set[int], set[tuple[str, ...]], Decimal]:
+        """Collect in-flight order slots from both Nautilus cache and local pending submits,
+        and self-heal stale `_pending_submit_slots` so a missed/denied event never deadlocks a slot.
+        """
+        entry_lvls: set[int] = set()
+        exit_keys: set[tuple[str, ...]] = set()
+        inflight_sell_qty = Decimal("0")
+        counted_sell_coids: set[str] = set()
+
+        inflight_fn = getattr(self.cache, "orders_inflight", None)
+        if callable(inflight_fn):
+            for o in inflight_fn(instrument_id=self.instrument_id):
+                coid = o.client_order_id.value
+                # PENDING_CANCEL / PENDING_UPDATE are already open orders in `orders_open`;
+                # we only need to add SUBMITTED (not-yet-open) orders here.
+                if getattr(o, "is_open", False):
+                    continue
+                meta = self._order_meta.get(coid) or _parse_tags(list(o.tags) if o.tags else None)
+                if o.side == OrderSide.BUY and not o.is_reduce_only:
+                    lvl = meta.get("level")
+                    if lvl is not None:
+                        entry_lvls.add(int(lvl))
+                elif o.side == OrderSide.SELL:
+                    lids = meta.get("lot_ids") or ((meta["lot_id"],) if meta.get("lot_id") else ())
+                    if lids:
+                        exit_keys.add(tuple(lids))
+                    inflight_sell_qty += Decimal(str(getattr(o, "leaves_qty", getattr(o, "quantity", 0))))
+                    counted_sell_coids.add(coid)
+
+        order_fn = getattr(self.cache, "order", None)
+        now_mono = time.monotonic()
+        for coid, slot in list(self._pending_submit_slots.items()):
+            cached = None
+            if callable(order_fn):
+                try:
+                    cached = order_fn(ClientOrderId(coid))
+                except Exception:
+                    cached = None
+            if cached is not None and (getattr(cached, "is_open", False) or getattr(cached, "is_closed", False)):
+                self._release_pending_submit(coid)
+                continue
+            submit_ts = self._pending_submit_ts.get(coid)
+            if (
+                submit_ts is not None
+                and (now_mono - submit_ts) >= self._pending_submit_ttl_sec
+                and not (cached is not None and getattr(cached, "is_inflight", False))
+            ):
+                self._release_pending_submit(coid)
+                self.publisher.append_action(
+                    "pending_submit_expired",
+                    {"client_order_id": coid, "slot": slot, "ttl_sec": self._pending_submit_ttl_sec},
+                )
+                try:
+                    self.log.warning(
+                        f"Released stale pending submit slot coid={coid} slot={slot} after {self._pending_submit_ttl_sec}s"
+                    )
+                except Exception:
+                    pass
+                continue
+            if slot.startswith("E:"):
+                entry_lvls.add(int(slot[2:]))
+            elif slot.startswith("X:"):
+                raw = slot[2:]
+                exit_keys.add(tuple(raw.split(",")) if raw else ())
+                if coid not in counted_sell_coids:
+                    inflight_sell_qty += self._pending_submit_qty.get(coid, Decimal("0"))
+                    counted_sell_coids.add(coid)
+
+        return entry_lvls, exit_keys, inflight_sell_qty
+
     def _release_pending_submit(self, coid: str) -> None:
         self._pending_submit_slots.pop(coid, None)
+        self._pending_submit_ts.pop(coid, None)
+        self._pending_submit_qty.pop(coid, None)
 
     def _submit_limit(self, intent: OrderIntent, price: Decimal, now: datetime) -> None:
         if self._instrument is None:
@@ -1587,8 +1785,16 @@ class APGNautilusStrategy(Strategy):
             }
         )
         self.store.commit()
-        self._pending_submit_slots[order.client_order_id.value] = slot_key
-        self.submit_order(order)
+        coid = order.client_order_id.value
+        self._pending_submit_slots[coid] = slot_key
+        self._pending_submit_ts[coid] = time.monotonic()
+        if intent.kind is OrderKind.EXIT:
+            self._pending_submit_qty[coid] = intent.qty
+        try:
+            self.submit_order(order)
+        except Exception:
+            self._release_pending_submit(coid)
+            raise
         self.publisher.append_action(
             "order_submit",
             {

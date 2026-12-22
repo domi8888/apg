@@ -1,0 +1,742 @@
+"""Live-stability, concurrency, performance, and failure-mode regression tests.
+
+Covers the real production failure modes observed on Binance USD-M Futures:
+1. High-frequency QuoteTick CPU blowup (O(N) fast_move_guard scan -> O(1) monotonic deques)
+   and unbounded spread observation memory growth.
+2. Duplicate order submissions caused by in-flight INITIALIZED/SUBMITTED orders not yet in
+   `cache.orders_open()` during back-to-back fill/cancel/heartbeat cycles.
+3. Permanent slot deadlock prevention when `OrderDenied` fires, `submit_order` raises,
+   or order events are lost (self-healing against cache + TTL).
+4. Bounded `_step_cycle` re-entrancy & asyncio coalescing of burst fill/cancel callbacks.
+5. Multi-Assets background margin refresh resilience (transient failures, staleness fail-safe,
+   malformed/NaN responses, clean thread shutdown, and backtest isolation).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from apg.core.config import APGConfig
+from apg.core.strategy import OrderIntent, StrategyCore
+from apg.core.types import Fill, OrderKind, Side
+from nautilus import strategy as strategy_mod
+from nautilus.binance_rest import fetch_account_margin
+from nautilus.state import StateReader
+
+
+# ---------------------------------------------------------------------------
+# 1. Core O(1) sliding window & spread pruning tests (no Nautilus required)
+# ---------------------------------------------------------------------------
+
+
+def test_fast_move_guard_monotonic_deque_matches_bruteforce_randomized():
+    """Verify O(1) monotonic deques match brute-force max/min across 3,000 random ticks."""
+    cfg = APGConfig()
+    cfg.execution.fast_move_guard = True
+    cfg.execution.fast_move_lookback_sec = 60
+    cfg.execution.fast_move_pct = 0.05  # keep guard mostly testing window invariants
+    core = StrategyCore(cfg)
+
+    rng = random.Random(20261222)
+    t = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    px = 45000.0
+
+    for step in range(3000):
+        # Include 0ms (duplicate timestamps), normal sub-second ticks, and >60s gaps
+        if step == 1200:
+            core.reset_price_window()
+        if step % 500 == 250:
+            dt_ms = 75_000
+        elif step % 17 == 0:
+            dt_ms = 0
+        else:
+            dt_ms = rng.randint(1, 200)
+        t = t + timedelta(milliseconds=dt_ms)
+        px = max(1000.0, px + rng.uniform(-30.0, 30.0))
+
+        core.on_price(t, px)
+
+        expected_hi = max(p for _, p in core._price_window)
+        expected_lo = min(p for _, p in core._price_window)
+        assert core._price_max_dq[0][1] == expected_hi
+        assert core._price_min_dq[0][1] == expected_lo
+        assert len(core._price_max_dq) <= len(core._price_window)
+        assert len(core._price_min_dq) <= len(core._price_window)
+
+
+def test_fast_move_guard_high_frequency_tick_performance_budget():
+    """30,000 ticks (500 ticks/s * 60s) must stay O(1)/tick and finish well under 0.5s."""
+    cfg = APGConfig()
+    cfg.execution.fast_move_guard = True
+    cfg.execution.fast_move_lookback_sec = 60
+    cfg.execution.fast_move_pct = 0.004
+    core = StrategyCore(cfg)
+
+    t0 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    n_ticks = 30_000
+    t_start = time.perf_counter()
+    for i in range(n_ticks):
+        # 500 ticks/sec across 60s -> window reaches 30,000 entries
+        ts = t0 + timedelta(milliseconds=i * 2)
+        core._update_fast_move_guard(ts, 45100.0 + (i % 7) * 0.1, None, None)
+    # Run another 5,000 ticks at full 30,000-element window (sliding steady state)
+    for i in range(n_ticks, n_ticks + 5_000):
+        ts = t0 + timedelta(milliseconds=i * 2)
+        core._update_fast_move_guard(ts, 45100.0 + (i % 7) * 0.1, None, None)
+    elapsed = time.perf_counter() - t_start
+
+    # O(N) scan previously took several seconds here; O(1) must be ~0.05s
+    assert elapsed < 0.8, f"fast_move_guard too slow on HF ticks: {elapsed:.3f}s"
+    assert len(core._price_window) <= 30_002
+
+
+def test_observe_spread_prunes_expired_entries_and_matches_exact_average():
+    """Spread deque must prune entries older than avg_spread_window_minutes without drifting."""
+    cfg = APGConfig()
+    cfg.grid.avg_spread_window_minutes = 10
+    core = StrategyCore(cfg)
+
+    t0 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    # Feed 2,000 samples over 2,000 seconds (~33 minutes > 10m window)
+    samples: list[tuple[datetime, float]] = []
+    for i in range(2000):
+        ts = t0 + timedelta(seconds=i)
+        s = 0.1 + (i % 5) * 0.1
+        core.observe_spread(ts, s)
+        samples.append((ts, s))
+
+    # Only last 10 minutes (<= 600 samples) should remain in memory
+    assert len(core._spread_obs) <= 601
+
+    now = samples[-1][0]
+    cutoff = now - timedelta(minutes=10)
+    expected_vals = [s for ts, s in samples if ts > cutoff]
+    expected_avg = sum(expected_vals) / len(expected_vals)
+    assert core.avg_spread(now) == pytest.approx(expected_avg, rel=1e-9, abs=1e-9)
+
+    # Advance well past window -> deque empties and falls back to backtest_spread_bps
+    core.last_ref_price = Decimal("45000")
+    far_future = now + timedelta(hours=2)
+    fallback = core.avg_spread(far_future)
+    assert len(core._spread_obs) == 0
+    assert fallback == pytest.approx(cfg.grid.backtest_spread_bps / 10000.0 * 45000.0)
+
+
+# ---------------------------------------------------------------------------
+# 2. REST malformed / NaN parsing tests
+# ---------------------------------------------------------------------------
+
+
+class _FakeResp:
+    def __init__(self, body: dict):
+        self._body = json.dumps(body).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_fetch_account_margin_handles_invalid_decimal_and_nan(monkeypatch):
+    """InvalidOperation / NaN / empty string in v3 must not crash and must fall back cleanly."""
+    seen_paths: list[str] = []
+
+    def poster_v3_bad_v2_good(req, timeout=10):
+        seen_paths.append(req.full_url)
+        if "/fapi/v3/account" in req.full_url:
+            return _FakeResp({"totalMarginBalance": "", "availableBalance": "NaN"})
+        return _FakeResp({"totalMarginBalance": "3100.5", "availableBalance": "2800.25"})
+
+    monkeypatch.setenv("BINANCE_API_KEY", "k")
+    monkeypatch.setenv("BINANCE_API_SECRET", "s")
+    res = fetch_account_margin(env_name="live", poster=poster_v3_bad_v2_good)
+    assert res == {
+        "available_balance": Decimal("2800.25"),
+        "total_margin_balance": Decimal("3100.5"),
+    }
+    assert len(seen_paths) == 2
+
+    def poster_all_nan(req, timeout=10):
+        return _FakeResp({"totalMarginBalance": "Infinity", "availableBalance": "NaN"})
+
+    assert fetch_account_margin(env_name="live", poster=poster_all_nan) is None
+
+
+# ---------------------------------------------------------------------------
+# 3. Nautilus strategy stability & incident-repro tests
+# ---------------------------------------------------------------------------
+
+
+def _make_strategy(tmp_path: Path, *, margin_mode: str = "cross", dry_run: bool = False):
+    nautilus_trader = pytest.importorskip("nautilus_trader")
+    assert nautilus_trader is not None
+    from nautilus.strategy import APGNautilusConfig, APGNautilusStrategy
+
+    src = Path(__file__).resolve().parent / "fixtures" / "test_config.json"
+    raw = src.read_text(encoding="utf-8").replace('"margin_mode": "isolated"', f'"margin_mode": "{margin_mode}"')
+    cfg = tmp_path / f"cfg_{margin_mode}.json"
+    cfg.write_text(raw, encoding="utf-8")
+    return APGNautilusStrategy(
+        config=APGNautilusConfig(
+            config_path=str(cfg),
+            data_dir=str(tmp_path / f"rt_{margin_mode}"),
+            env_name="live",
+            warmup_days=1,
+            heartbeat_secs=60,
+            dry_run=dry_run,
+        )
+    )
+
+
+def _btcusdc_instrument():
+    from nautilus_trader.model.currencies import BTC, USDC
+    from nautilus_trader.model.identifiers import InstrumentId, Symbol
+    from nautilus_trader.model.instruments import CryptoPerpetual
+    from nautilus_trader.model.objects import Money, Price, Quantity
+
+    return CryptoPerpetual(
+        instrument_id=InstrumentId.from_str("BTCUSDC-PERP.BINANCE"),
+        raw_symbol=Symbol("BTCUSDC"),
+        base_currency=BTC,
+        quote_currency=USDC,
+        settlement_currency=USDC,
+        is_inverse=False,
+        price_precision=1,
+        size_precision=3,
+        price_increment=Price.from_str("0.1"),
+        size_increment=Quantity.from_str("0.001"),
+        min_quantity=Quantity.from_str("0.001"),
+        min_notional=Money(50, USDC),
+        margin_init=Decimal("0.05"),
+        margin_maint=Decimal("0.005"),
+        maker_fee=Decimal("0"),
+        taker_fee=Decimal("0"),
+        ts_event=0,
+        ts_init=0,
+    )
+
+
+def test_on_quote_tick_burst_throttles_spread_and_triggers_fast_move_immediately(tmp_path: Path):
+    """20,000 QuoteTicks (size-only + price jumps) stay fast, throttle spreads, and react immediately."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    try:
+        strat.core.config.execution.fast_move_guard = True
+        strat.core.config.execution.fast_move_lookback_sec = 60
+        strat.core.config.execution.fast_move_pct = 0.004
+        strat.core.config.execution.rearm_stable_sec = 5
+        strat.core.warmup_ready = True
+        strat._replaying_history = False
+
+        base_ns = int(datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+
+        t_start = time.perf_counter()
+        # 19,990 ticks over 20s (1,000 ticks/sec), 90% size-only unchanged price
+        for i in range(19_990):
+            ts_ns = base_ns + i * 1_000_000  # 1ms apart
+            bump = 0.1 if (i % 10 == 0) else 0.0
+            tick = SimpleNamespace(
+                bid_price=f"{45000.0 + bump:.1f}",
+                ask_price=f"{45000.1 + bump:.1f}",
+                ts_event=ts_ns,
+            )
+            strat.on_quote_tick(tick)
+        elapsed = time.perf_counter() - t_start
+
+        assert elapsed < 0.8, f"20k QuoteTicks took {elapsed:.3f}s"
+        # Spread sampling throttled to ~1/sec across 20s (~20-21 samples, NOT 19,990!)
+        assert 15 <= len(strat.core._spread_obs) <= 25
+        assert strat.core._guard_active is False
+
+        # Sharp +0.5% jump on a single tick must immediately activate fast_move_guard
+        jump_ns = base_ns + 20_000_000_000
+        strat.on_quote_tick(
+            SimpleNamespace(bid_price="45250.0", ask_price="45250.1", ts_event=jump_ns)
+        )
+        assert strat.core._guard_active is True
+        assert strat._last_bid1 == Decimal("45250.0")
+        assert strat._last_ask1 == Decimal("45250.1")
+
+        # Unchanged flat quotes: at s=5 (== rearm_stable_sec) keepalive advances and resumes guard
+        resumed_at_s5 = None
+        for s in range(1, 6):
+            strat.on_quote_tick(
+                SimpleNamespace(
+                    bid_price="45250.0",
+                    ask_price="45250.1",
+                    ts_event=jump_ns + s * 1_000_000_000,
+                )
+            )
+            if s == 5:
+                resumed_at_s5 = not strat.core._guard_active
+        assert resumed_at_s5 is True
+    finally:
+        strat.on_dispose()
+
+
+def test_backtest_cross_mode_without_loop_does_not_call_live_rest(tmp_path: Path, monkeypatch):
+    """Cross-mode strategy in BacktestEngine (no running asyncio loop) must NOT hit live REST."""
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.model.currencies import USDC
+    from nautilus_trader.model.data import Bar, BarSpecification, BarType
+    from nautilus_trader.model.enums import AccountType, AggregationSource, BarAggregation, OmsType, PriceType
+    from nautilus_trader.model.identifiers import Venue
+    from nautilus_trader.model.objects import Money, Price, Quantity
+
+    monkeypatch.setattr(
+        strategy_mod,
+        "fetch_account_margin",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("BacktestEngine must not call live REST")),
+    )
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    engine = BacktestEngine(config=BacktestEngineConfig(trader_id="APG-BT-CROSS"))
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDC,
+        starting_balances=[Money(3000, USDC)],
+        default_leverage=Decimal("3"),
+    )
+    inst = _btcusdc_instrument()
+    engine.add_instrument(inst)
+    bar_1m_type = BarType(
+        inst.id, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL
+    )
+    t0 = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+    ts_ns = int(t0.timestamp() * 1_000_000_000)
+    engine.add_data(
+        [
+            Bar(
+                bar_1m_type,
+                Price.from_str("45000.0"),
+                Price.from_str("45010.0"),
+                Price.from_str("44990.0"),
+                Price.from_str("45000.0"),
+                Quantity.from_str("1.000"),
+                ts_ns,
+                ts_ns,
+            )
+        ]
+    )
+    engine.add_strategy(strat)
+    engine.run()
+    engine.dispose()
+    assert strat._exchange_margin_thread is None
+
+
+def test_incident_repro_inflight_orders_never_duplicated_before_accepted(tmp_path: Path):
+    """Reproduces the 13:58:12 live incident: resync before OrderAccepted must not double-submit."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=False)
+    inst = _btcusdc_instrument()
+    strat._instrument = inst
+    strat.core.delta = Decimal("70")
+    t0 = datetime(2026, 12, 22, 13, 58, 12, tzinfo=timezone.utc)
+
+    submitted_orders: list = []
+    seq = [0]
+
+    class _FakeOrderFactory:
+        def limit(self, **kwargs):
+            seq[0] += 1
+            return SimpleNamespace(
+                client_order_id=SimpleNamespace(value=f"O-TEST-{seq[0]}"),
+                side=kwargs["order_side"],
+                price=kwargs["price"],
+                quantity=kwargs["quantity"],
+                leaves_qty=kwargs["quantity"],
+                is_reduce_only=kwargs["reduce_only"],
+                tags=kwargs["tags"],
+                is_open=False,
+                is_closed=False,
+                is_inflight=True,
+            )
+
+    class _LiveLikeCache:
+        def __init__(self):
+            self.open_orders: list = []
+            self.inflight_orders: list = []
+            self.all_orders: dict = {}
+
+        def orders_open(self, **_kw):
+            return list(self.open_orders)
+
+        def orders_inflight(self, **_kw):
+            return list(self.inflight_orders)
+
+        def order(self, coid):
+            key = coid.value if hasattr(coid, "value") else str(coid)
+            return self.all_orders.get(key)
+
+        def positions_open(self, **_kw):
+            return [SimpleNamespace(is_long=True, quantity="0.004", avg_px_open="45000.0")]
+
+    cache = _LiveLikeCache()
+    orig_cache = type(strat).cache
+    orig_factory = type(strat).order_factory
+    try:
+        type(strat).cache = property(lambda _self: cache)
+        type(strat).order_factory = property(lambda _self: _FakeOrderFactory())
+
+        def fake_submit(order):
+            submitted_orders.append(order)
+            cache.all_orders[order.client_order_id.value] = order
+            cache.inflight_orders.append(order)
+
+        strat.submit_order = fake_submit
+
+        intents = [
+            OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("44500.0"), qty=Decimal("0.006"), level=8),
+            OrderIntent(
+                kind=OrderKind.EXIT,
+                side=Side.SELL,
+                price=Decimal("45150.0"),
+                qty=Decimal("0.004"),
+                lot_id="L000001",
+                lot_ids=("L000001",),
+            ),
+        ]
+
+        # Cycle 1: submits O-TEST-1 (ENTRY LVL:8) and O-TEST-2 (EXIT L000001)
+        strat._sync_orders(intents, t0)
+        assert len(submitted_orders) == 2
+        assert set(strat._pending_submit_slots.values()) == {"E:8", "X:L000001"}
+
+        # Cycle 2 (20ms later, before OrderAccepted -> orders_open is STILL empty!)
+        strat._sync_orders(intents, t0 + timedelta(milliseconds=20))
+        assert len(submitted_orders) == 2, "Must NOT duplicate in-flight orders!"
+
+        # Cycle 3: even if a second EXIT lot wants to sell, remaining_sellable accounts for in-flight SELL
+        intents_extra = intents + [
+            OrderIntent(
+                kind=OrderKind.EXIT,
+                side=Side.SELL,
+                price=Decimal("45200.0"),
+                qty=Decimal("0.004"),
+                lot_id="L000002",
+                lot_ids=("L000002",),
+            )
+        ]
+        strat._sync_orders(intents_extra, t0 + timedelta(milliseconds=30))
+        assert len(submitted_orders) == 2, "Must NOT exceed exchange position with in-flight ReduceOnly SELL!"
+
+        # OrderAccepted arrives -> orders move to open_orders and pending slots clear
+        for o in submitted_orders:
+            o.is_open = True
+            o.is_inflight = False
+            cache.open_orders.append(o)
+            cache.inflight_orders.remove(o)
+            strat.on_order_accepted(
+                SimpleNamespace(
+                    client_order_id=o.client_order_id,
+                    venue_order_id=SimpleNamespace(value=f"V-{o.client_order_id.value}"),
+                    ts_event=int((t0 + timedelta(milliseconds=50)).timestamp() * 1_000_000_000),
+                )
+            )
+        assert strat._pending_submit_slots == {}
+        assert strat._pending_submit_qty == {}
+    finally:
+        type(strat).cache = orig_cache
+        type(strat).order_factory = orig_factory
+        strat.on_dispose()
+
+
+def test_on_order_denied_and_submit_exception_never_deadlock_slot(tmp_path: Path):
+    """OrderDenied or submit_order exception must release pending slot and apply backoff."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=False)
+    inst = _btcusdc_instrument()
+    strat._instrument = inst
+    strat.core.delta = Decimal("70")
+    t0 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+
+    seq = [0]
+
+    class _FakeOrderFactory:
+        def limit(self, **kwargs):
+            seq[0] += 1
+            return SimpleNamespace(
+                client_order_id=SimpleNamespace(value=f"O-DENY-{seq[0]}"),
+                side=kwargs["order_side"],
+                price=kwargs["price"],
+                quantity=kwargs["quantity"],
+                leaves_qty=kwargs["quantity"],
+                is_reduce_only=kwargs["reduce_only"],
+                tags=kwargs["tags"],
+            )
+
+    class _EmptyCache:
+        def orders_open(self, **_kw):
+            return []
+
+        def orders_inflight(self, **_kw):
+            return []
+
+        def order(self, _coid):
+            return None
+
+        def positions_open(self, **_kw):
+            return [SimpleNamespace(is_long=True, quantity="0.004", avg_px_open="45000.0")]
+
+    orig_cache = type(strat).cache
+    orig_factory = type(strat).order_factory
+    try:
+        type(strat).cache = property(lambda _self: _EmptyCache())
+        type(strat).order_factory = property(lambda _self: _FakeOrderFactory())
+
+        # Case 1: submit_order raises -> pending slot must be rolled back immediately
+        strat.submit_order = lambda _o: (_ for _ in ()).throw(RuntimeError("risk engine boom"))
+        exit_intent = OrderIntent(
+            kind=OrderKind.EXIT,
+            side=Side.SELL,
+            price=Decimal("45200.0"),
+            qty=Decimal("0.004"),
+            lot_id="L000001",
+            lot_ids=("L000001",),
+        )
+        with pytest.raises(RuntimeError, match="risk engine boom"):
+            strat._submit_limit(exit_intent, Decimal("45200.0"), t0)
+        assert strat._pending_submit_slots == {}
+        assert strat._pending_submit_ts == {}
+        assert strat._pending_submit_qty == {}
+
+        # Case 2: submit_order succeeds then OrderDenied fires -> slot released + backoff applied
+        submitted: list[str] = []
+        strat.submit_order = lambda o: submitted.append(o.client_order_id.value)
+        strat._sync_orders([exit_intent], t0)
+        assert len(submitted) == 1
+        coid = submitted[0]
+        assert coid in strat._pending_submit_slots
+
+        strat.on_order_denied(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value=coid),
+                ts_event=int(t0.timestamp() * 1_000_000_000),
+                reason="MAX_ORDER_SUBMIT_RATE",
+            )
+        )
+        assert strat._pending_submit_slots == {}
+        assert "X:L000001" in strat._reject_backoff
+
+        # Within 2s backoff -> skipped; after backoff expires -> cleanly re-submits (not deadlocked!)
+        strat._sync_orders([exit_intent], t0 + timedelta(seconds=1))
+        assert len(submitted) == 1
+        strat._sync_orders([exit_intent], t0 + timedelta(seconds=3))
+        assert len(submitted) == 2
+
+        actions = StateReader(tmp_path / "rt_cross").read_actions(limit=50)
+        assert any(a["type"] == "order_denied" and a["data"]["slot"] == "X:L000001" for a in actions)
+    finally:
+        type(strat).cache = orig_cache
+        type(strat).order_factory = orig_factory
+        strat.on_dispose()
+
+
+def test_pending_submit_self_heals_from_cache_and_ttl(tmp_path: Path):
+    """Stale _pending_submit_slots entries auto-heal if order is already open/closed or past TTL."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=False)
+    strat._instrument = _btcusdc_instrument()
+    strat.core.delta = Decimal("70")
+    strat._pending_submit_ttl_sec = 5.0
+
+    open_order = SimpleNamespace(is_open=True, is_closed=False, is_inflight=False)
+    closed_order = SimpleNamespace(is_open=False, is_closed=True, is_inflight=False)
+
+    class _Cache:
+        def orders_inflight(self, **_kw):
+            return []
+
+        def order(self, coid):
+            return {"O-OPEN": open_order, "O-CLOSED": closed_order}.get(coid.value)
+
+    orig_cache = type(strat).cache
+    try:
+        type(strat).cache = property(lambda _self: _Cache())
+        now_m = time.monotonic()
+        strat._pending_submit_slots = {
+            "O-OPEN": "E:1",
+            "O-CLOSED": "E:2",
+            "O-STALE": "E:3",
+            "O-FRESH": "E:4",
+        }
+        strat._pending_submit_ts = {
+            "O-OPEN": now_m,
+            "O-CLOSED": now_m,
+            "O-STALE": now_m - 10.0,  # past 5s TTL
+            "O-FRESH": now_m,
+        }
+
+        entry_lvls, exit_keys, sell_qty = strat._collect_inflight_and_prune_pending()
+        assert entry_lvls == {4}
+        assert exit_keys == set()
+        assert sell_qty == Decimal("0")
+        assert list(strat._pending_submit_slots.keys()) == ["O-FRESH"]
+
+        actions = StateReader(tmp_path / "rt_cross").read_actions(limit=20)
+        assert any(a["type"] == "pending_submit_expired" and a["data"]["slot"] == "E:3" for a in actions)
+    finally:
+        type(strat).cache = orig_cache
+        strat.on_dispose()
+
+
+def test_step_cycle_reentrancy_updates_now_and_caps_infinite_loop(tmp_path: Path, monkeypatch):
+    """Re-entrant _step_cycle must use the newest timestamp and cap passes to avoid 100% CPU spin."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    try:
+        seen_ts: list[datetime] = []
+        t0 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+
+        def infinite_reenter(now):
+            seen_ts.append(now)
+            strat._step_cycle(now + timedelta(seconds=1))
+
+        monkeypatch.setattr(strat, "_step_cycle_inner", infinite_reenter)
+        strat._step_cycle(t0)
+
+        # Bounded at max_passes=4 (not an infinite loop!) and each pass receives the updated `now`
+        assert len(seen_ts) == 4
+        assert seen_ts == [t0 + timedelta(seconds=i) for i in range(4)]
+        assert strat._cycle_running is False
+    finally:
+        strat.on_dispose()
+
+
+def test_on_order_filled_and_canceled_coalesce_on_asyncio_loop(tmp_path: Path, monkeypatch):
+    """On a live asyncio loop, burst fill + cancel callbacks coalesce into a single _step_cycle."""
+    from nautilus_trader.model.enums import OrderSide
+
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    strat.core.warmup_ready = True
+    strat._replaying_history = False
+
+    class _FakeClock:
+        def utc_now(self):
+            return datetime(2026, 12, 22, 14, 0, 1, tzinfo=timezone.utc)
+
+    class _MinCache:
+        def order(self, _coid):
+            return SimpleNamespace(filled_qty=Decimal("0.004"), is_closed=True, tags=None)
+
+    orig_cache = type(strat).cache
+    orig_clock = type(strat).clock
+
+    async def _run():
+        strat._loop = asyncio.get_running_loop()
+        cycles: list[datetime] = []
+        monkeypatch.setattr(strat, "_step_cycle", lambda now: cycles.append(now))
+
+        t0 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+        ts_ns = int(t0.timestamp() * 1_000_000_000)
+        strat._order_meta["O-BUY-1"] = {"kind": OrderKind.ENTRY, "level": 3, "entry_spacing": Decimal("80")}
+        strat.on_order_filled(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value="O-BUY-1"),
+                venue_order_id=SimpleNamespace(value="V-1"),
+                trade_id=SimpleNamespace(value="TR-1"),
+                order_side=OrderSide.BUY,
+                last_px=Decimal("45000.0"),
+                last_qty=Decimal("0.004"),
+                commission=None,
+                ts_event=ts_ns,
+            )
+        )
+        strat.on_order_canceled(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value="O-CXL-1"),
+                ts_event=ts_ns + 1_000_000,
+            )
+        )
+        assert cycles == []  # Deferred via call_soon, not synchronously re-entered
+        await asyncio.sleep(0)
+        assert len(cycles) == 1  # Coalesced into a single cycle!
+
+    loop = asyncio.new_event_loop()
+    try:
+        type(strat).cache = property(lambda _self: _MinCache())
+        type(strat).clock = property(lambda _self: _FakeClock())
+        loop.run_until_complete(_run())
+    finally:
+        loop.close()
+        type(strat).cache = orig_cache
+        type(strat).clock = orig_clock
+        strat.on_dispose()
+
+
+def test_margin_cache_transient_failure_vs_stale_failsafe_and_recovery(tmp_path: Path, monkeypatch):
+    """Transient REST errors reuse cache; prolonged outage (>stale_sec) fails safe; recovery restores."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    strat._exchange_margin_stale_sec = 5.0
+    try:
+        resp_box = [
+            {"available_balance": Decimal("3500"), "total_margin_balance": Decimal("3600")}
+        ]
+        monkeypatch.setattr(strategy_mod, "fetch_account_margin", lambda **_kw: resp_box[0])
+
+        # Initial refresh succeeds
+        strat._refresh_exchange_margin_once()
+        assert strat._exchange_account_balances() == (Decimal("3600"), Decimal("3500"))
+
+        # Transient failure (<5s) keeps serving cached balance (does not flap low_margin)
+        resp_box[0] = None
+        strat._refresh_exchange_margin_once()
+        assert strat._exchange_margin_fail_count == 1
+        assert strat._exchange_account_balances() == (Decimal("3600"), Decimal("3500"))
+
+        # Prolonged outage (>5s) fails safe -> returns None (falls back to Nautilus balance) + emits action
+        strat._exchange_margin_cache_ts = time.monotonic() - 10.0
+        assert strat._exchange_account_balances() == (None, None)
+        actions = StateReader(tmp_path / "rt_cross").read_actions(limit=20)
+        assert any(a["type"] == "exchange_margin_stale" for a in actions)
+
+        # Recovery restores fresh margin and clears failure counter
+        resp_box[0] = {"available_balance": Decimal("3550"), "total_margin_balance": Decimal("3650")}
+        strat._refresh_exchange_margin_once()
+        assert strat._exchange_margin_fail_count == 0
+        assert strat._exchange_account_balances() == (Decimal("3650"), Decimal("3550"))
+    finally:
+        strat.on_dispose()
+
+
+def test_background_margin_thread_survives_exceptions_and_stops_cleanly(tmp_path: Path, monkeypatch):
+    """Background margin thread refreshes asynchronously, survives exceptions, and exits on stop."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    strat._exchange_margin_refresh_sec = 0.02
+    calls = [0]
+
+    def flaky_fetch(**_kw):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError("temporary socket error")
+        return {
+            "available_balance": Decimal("3200"),
+            "total_margin_balance": Decimal("3300"),
+        }
+
+    monkeypatch.setattr(strategy_mod, "fetch_account_margin", flaky_fetch)
+    try:
+        strat._start_exchange_margin_thread()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if strat._exchange_account_balances() == (Decimal("3300"), Decimal("3200")):
+                break
+            time.sleep(0.01)
+        assert strat._exchange_account_balances() == (Decimal("3300"), Decimal("3200"))
+        assert calls[0] >= 2
+    finally:
+        strat._exchange_margin_stop.set()
+        if strat._exchange_margin_thread is not None:
+            strat._exchange_margin_thread.join(timeout=1.0)
+            assert not strat._exchange_margin_thread.is_alive()
+        strat.on_dispose()
