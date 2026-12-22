@@ -81,9 +81,10 @@ def build_node(
         ),
         exec_engine=LiveExecEngineConfig(
             reconciliation=True,
-            reconciliation_lookback_mins=1440,
-            open_check_interval_secs=5.0,
-            open_check_open_only=False,
+            reconciliation_lookback_mins=10080,
+            open_check_interval_secs=15.0,
+            open_check_open_only=True,
+            open_check_lookback_mins=43200,
             graceful_shutdown_on_exception=True,
         ),
         cache=CacheConfig(

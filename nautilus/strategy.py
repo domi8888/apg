@@ -415,21 +415,12 @@ class APGNautilusStrategy(Strategy):
                     f"Reconciled offline ENTRY fill {coid}: qty={take} @ {avg_px}, lot={lot.lot_id if lot else None}"
                 )
             elif order.side == OrderSide.SELL and lot_qty > ex_qty:
-                lot_ids = meta.get("lot_ids") or ((meta["lot_id"],) if meta.get("lot_id") else ())
-                if not lot_ids:
-                    open_lots = self.core.ledger.open_lots()
-                    exact = [
-                        l
-                        for l in open_lots
-                        if (l.sell_price or l.target_price) == Decimal(str(order.price))
-                        and l.remaining_qty == delta_qty
-                    ]
-                    candidates = exact or sorted(open_lots, key=lambda l: l.target_price)
-                    lot_ids = tuple(l.lot_id for l in candidates)
-
+                primary_lids, fallback_lids = self._candidate_exit_lot_ids(
+                    meta, Decimal(str(order.price)), delta_qty
+                )
                 rem = min(delta_qty, lot_qty - ex_qty)
                 applied_lids: list[str] = []
-                for lid in lot_ids:
+                for lid in primary_lids + fallback_lids:
                     if rem <= 0:
                         break
                     lot_obj = self.core.ledger.lots.get(lid)
@@ -593,20 +584,10 @@ class APGNautilusStrategy(Strategy):
             meta = order_id_to_meta.get(oid, {})
 
             if side == "SELL" and lot_qty > ex_qty:
-                lot_ids = meta.get("lot_ids") or ((meta["lot_id"],) if meta.get("lot_id") else ())
-                if not lot_ids:
-                    cur_open = self.core.ledger.open_lots()
-                    exact = [
-                        l
-                        for l in cur_open
-                        if (l.sell_price or l.target_price) == px and l.remaining_qty == eff_qty
-                    ]
-                    cands = exact or sorted(cur_open, key=lambda l: l.target_price)
-                    lot_ids = tuple(l.lot_id for l in cands)
-
+                primary_lids, fallback_lids = self._candidate_exit_lot_ids(meta, px, eff_qty)
                 rem = min(eff_qty, lot_qty - ex_qty)
                 applied_lids: list[str] = []
-                for lid in lot_ids:
+                for lid in primary_lids + fallback_lids:
                     if rem <= 0:
                         break
                     lot_obj = self.core.ledger.lots.get(lid)
@@ -719,6 +700,32 @@ class APGNautilusStrategy(Strategy):
             self._persist_anchor_if_changed()
             self.store.commit()
             self._drain_core_events()
+
+    def _candidate_exit_lot_ids(
+        self,
+        meta: dict[str, Any],
+        price: Decimal,
+        qty: Decimal,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return (primary_lot_ids, fallback_open_lot_ids) for allocating a SELL fill.
+
+        If metadata lot_ids are already closed (e.g. duplicate/reconciled TP exit), fallback
+        allocates any remainder to open lots sorted by target_price so ledger stays aligned
+        with exchange net position instead of stranding an orphan lot.
+        """
+        raw_primary = meta.get("lot_ids") or ((meta["lot_id"],) if meta.get("lot_id") else ())
+        primary = tuple(dict.fromkeys(str(x) for x in raw_primary if x))
+        primary_set = set(primary)
+        open_lots = [l for l in self.core.ledger.open_lots() if l.lot_id not in primary_set]
+        exact = [
+            l
+            for l in open_lots
+            if (l.sell_price or l.target_price) == price and l.remaining_qty == qty
+        ]
+        exact_ids = {l.lot_id for l in exact}
+        rest = sorted((l for l in open_lots if l.lot_id not in exact_ids), key=lambda l: l.target_price)
+        fallback = tuple(l.lot_id for l in exact) + tuple(l.lot_id for l in rest)
+        return primary, fallback
 
     def _extract_order_commission(self, order: Any, delta_qty: Decimal, filled_qty: Decimal) -> Decimal:
         comms_fn = getattr(order, "commissions", None)
@@ -1057,12 +1064,12 @@ class APGNautilusStrategy(Strategy):
                 },
             )
         else:
-            lot_ids = meta.get("lot_ids") or ((meta["lot_id"],) if meta.get("lot_id") else ())
-            if not lot_ids:
-                open_sorted = sorted(self.core.ledger.open_lots(), key=lambda l: l.target_price)
-                lot_ids = tuple(l.lot_id for l in open_sorted)
+            primary_lids, fallback_lids = self._candidate_exit_lot_ids(meta, px, qty)
+            primary_set = set(primary_lids)
             rem = qty
-            for lid in lot_ids:
+            applied_lids: list[str] = []
+            reallocated_lids: list[str] = []
+            for lid in primary_lids + fallback_lids:
                 if rem <= 0:
                     break
                 lot_obj = self.core.ledger.lots.get(lid)
@@ -1097,14 +1104,32 @@ class APGNautilusStrategy(Strategy):
                         lot_id=lid,
                         trade_id=trade_id,
                     )
+                applied_lids.append(lid)
+                if primary_set and lid not in primary_set:
+                    reallocated_lids.append(lid)
                 rem -= take
+            if reallocated_lids:
+                payload = {
+                    "client_order_id": coid,
+                    "original_lot_ids": list(primary_lids),
+                    "reallocated_lot_ids": reallocated_lids,
+                    "fill_qty": str(qty),
+                    "price": str(px),
+                }
+                if not self._store_closed:
+                    self.store.insert_event(ts, "sell_fill_reallocated", payload)
+                self.publisher.append_action("sell_fill_reallocated", payload)
+                try:
+                    self.log.warning(f"SELL fill reallocated to remaining open lots: {payload}")
+                except Exception:
+                    pass
             if rem > 0:
                 payload = {
                     "client_order_id": coid,
                     "unallocated_qty": str(rem),
                     "fill_qty": str(qty),
                     "price": str(px),
-                    "lot_ids": list(lot_ids),
+                    "lot_ids": list(primary_lids),
                 }
                 if not self._store_closed:
                     self.store.insert_event(ts, "sell_fill_unallocated", payload)
@@ -1122,7 +1147,7 @@ class APGNautilusStrategy(Strategy):
                     "qty": str(qty),
                     "cum_filled": str(cum_filled),
                     "order_status": ord_status,
-                    "lot_ids": list(lot_ids),
+                    "lot_ids": applied_lids or list(primary_lids),
                 },
             )
 
@@ -1457,6 +1482,8 @@ class APGNautilusStrategy(Strategy):
         if self._instrument is None or self._stopping:
             return
         tick = self.apg_config.instrument.tick_size
+        step = self.apg_config.instrument.step_size
+        qty_tol = step * Decimal(max(0, int(self.apg_config.execution.qty_change_tolerance_steps)))
         reprice_thresh = to_decimal(self.apg_config.execution.reprice_threshold_delta_frac) * (
             self.core.delta or Decimal("0")
         )
@@ -1530,7 +1557,7 @@ class APGNautilusStrategy(Strategy):
                 cur_px = Decimal(str(keep.price))
                 cur_leaves = Decimal(str(keep.leaves_qty))
                 recently_mod = key in self._last_modify_ts and (now - self._last_modify_ts[key]) < min_mod_iv
-                if (abs(cur_px - px) < reprice_thresh or cur_px == px) and cur_leaves == intent.qty:
+                if (abs(cur_px - px) < reprice_thresh or cur_px == px) and abs(cur_leaves - intent.qty) <= qty_tol:
                     continue
                 if recently_mod:
                     continue

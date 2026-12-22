@@ -740,3 +740,300 @@ def test_background_margin_thread_survives_exceptions_and_stops_cleanly(tmp_path
             strat._exchange_margin_thread.join(timeout=1.0)
             assert not strat._exchange_margin_thread.is_alive()
         strat.on_dispose()
+
+
+# ---------------------------------------------------------------------------
+# 4. Nautilus open_check config, SELL reallocation, reconcile throttle, qty tol
+# ---------------------------------------------------------------------------
+
+
+def test_build_node_uses_open_only_and_long_lookback_for_gtc_orders(tmp_path: Path, monkeypatch):
+    """Prevent 60-minute GTC orders from being falsely marked ORDER_NOT_FOUND_AT_VENUE -> REJECTED."""
+    from nautilus.live import build_node
+
+    cfg_path = Path(__file__).resolve().parent / "fixtures" / "test_config.json"
+    monkeypatch.setenv("BINANCE_TESTNET_API_KEY", "dummy_key")
+    monkeypatch.setenv("BINANCE_TESTNET_API_SECRET", "dummy_secret")
+
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(asyncio, "get_event_loop", lambda: loop)
+    node = None
+    try:
+        node = build_node(cfg_path, "testnet", tmp_path / "node_rt", dry_run=True)
+        ee = node.kernel.exec_engine
+        assert ee.open_check_open_only is True
+        assert ee.open_check_lookback_mins >= 43200
+        assert ee.reconciliation_lookback_mins >= 10080
+    finally:
+        if node is not None:
+            node.dispose()
+        loop.close()
+
+
+def test_sell_fill_reallocates_to_remaining_open_lot_when_meta_lot_already_closed(tmp_path: Path):
+    """If two exit fills share the same lot tag (e.g. duplicate TP), remainder closes other open lots."""
+    from nautilus_trader.model.enums import OrderSide
+
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    t0 = datetime(2026, 12, 22, 18, 0, 0, tzinfo=timezone.utc)
+
+    class _MinCache:
+        def order(self, _coid):
+            return SimpleNamespace(filled_qty=Decimal("0.004"), is_closed=True, tags=None)
+
+    orig_cache = type(strat).cache
+    try:
+        type(strat).cache = property(lambda _self: _MinCache())
+        lot1 = strat.core.on_fill(
+            Fill(
+                ts=t0,
+                client_order_id="O-BUY-1",
+                side=Side.BUY,
+                price=Decimal("45160.0"),
+                qty=Decimal("0.004"),
+                fee=Decimal("0"),
+                kind=OrderKind.ENTRY,
+                level=1,
+                entry_spacing=Decimal("70"),
+                order_id="O-BUY-1",
+            )
+        )
+        lot2 = strat.core.on_fill(
+            Fill(
+                ts=t0 + timedelta(minutes=1),
+                client_order_id="O-BUY-2",
+                side=Side.BUY,
+                price=Decimal("45090.0"),
+                qty=Decimal("0.004"),
+                fee=Decimal("0"),
+                kind=OrderKind.ENTRY,
+                level=2,
+                entry_spacing=Decimal("70"),
+                order_id="O-BUY-2",
+            )
+        )
+        assert lot1 is not None and lot2 is not None
+        strat.store.upsert_lot(lot1)
+        strat.store.upsert_lot(lot2)
+        strat.store.commit()
+
+        # Both SELL orders are tagged with lot2 (simulating a duplicate exit fill)
+        strat._order_meta["O-SELL-A"] = {"kind": OrderKind.EXIT, "lot_id": lot2.lot_id, "lot_ids": (lot2.lot_id,)}
+        strat._order_meta["O-SELL-B"] = {"kind": OrderKind.EXIT, "lot_id": lot2.lot_id, "lot_ids": (lot2.lot_id,)}
+        ts_ns = int((t0 + timedelta(minutes=10)).timestamp() * 1_000_000_000)
+
+        for coid, vid, tid in (("O-SELL-A", "V-1", "T-1"), ("O-SELL-B", "V-2", "T-2")):
+            strat.on_order_filled(
+                SimpleNamespace(
+                    client_order_id=SimpleNamespace(value=coid),
+                    venue_order_id=SimpleNamespace(value=vid),
+                    trade_id=SimpleNamespace(value=tid),
+                    order_side=OrderSide.SELL,
+                    last_px=Decimal("45200.0"),
+                    last_qty=Decimal("0.004"),
+                    commission=None,
+                    ts_event=ts_ns,
+                )
+            )
+
+        # Both lots must now be closed; ledger stays reconciled at 0
+        assert strat.core.ledger.open_lots() == []
+        assert strat.core.ledger.open_lots_qty == Decimal("0")
+        actions = StateReader(tmp_path / "rt_cross").read_actions(limit=50)
+        assert any(a["type"] == "sell_fill_reallocated" for a in actions)
+        assert not any(a["type"] == "sell_fill_unallocated" for a in actions)
+    finally:
+        type(strat).cache = orig_cache
+        strat.on_dispose()
+
+
+def test_rest_offline_reconcile_reallocates_when_order_meta_points_to_closed_lot(tmp_path: Path):
+    """Restart REST reconciliation closes stranded open lot even when order meta points to an already-closed lot."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    t0 = datetime(2026, 12, 22, 18, 0, 0, tzinfo=timezone.utc)
+
+    try:
+        lot1 = strat.core.on_fill(
+            Fill(
+                ts=t0,
+                client_order_id="O-BUY-1",
+                side=Side.BUY,
+                price=Decimal("45160.0"),
+                qty=Decimal("0.004"),
+                fee=Decimal("0"),
+                kind=OrderKind.ENTRY,
+                level=1,
+                entry_spacing=Decimal("70"),
+                order_id="O-BUY-1",
+            )
+        )
+        lot2 = strat.core.on_fill(
+            Fill(
+                ts=t0 + timedelta(minutes=1),
+                client_order_id="O-BUY-2",
+                side=Side.BUY,
+                price=Decimal("45090.0"),
+                qty=Decimal("0.004"),
+                fee=Decimal("0"),
+                kind=OrderKind.ENTRY,
+                level=2,
+                entry_spacing=Decimal("70"),
+                order_id="O-BUY-2",
+            )
+        )
+        assert lot1 is not None and lot2 is not None
+        # Close lot2 already, leaving lot1 open (ledger=0.004 vs exchange=0)
+        strat.core.on_fill(
+            Fill(
+                ts=t0 + timedelta(minutes=5),
+                client_order_id="O-SELL-A",
+                side=Side.SELL,
+                price=Decimal("45200.0"),
+                qty=Decimal("0.004"),
+                fee=Decimal("0"),
+                kind=OrderKind.EXIT,
+                lot_id=lot2.lot_id,
+                order_id="O-SELL-A",
+            )
+        )
+        strat.store.upsert_lot(lot1)
+        strat.store.upsert_lot(lot2)
+        strat.store.upsert_order(
+            {
+                "client_order_id": "O-SELL-B",
+                "strategy_id": strat.apg_config.strategy_id,
+                "symbol": str(strat.instrument_id),
+                "order_id": "90000112",
+                "lot_id": lot2.lot_id,  # Points to already-closed lot2!
+                "grid_level": None,
+                "side": "SELL",
+                "kind": "EXIT",
+                "order_type": "LIMIT",
+                "price": Decimal("45200.0"),
+                "quantity": Decimal("0.004"),
+                "filled_quantity": Decimal("0.004"),
+                "status": "FILLED",
+                "created_at": t0,
+                "updated_at": t0,
+                "entry_spacing": None,
+            }
+        )
+        strat._order_meta["O-SELL-B"] = {"kind": OrderKind.EXIT, "lot_id": lot2.lot_id, "lot_ids": (lot2.lot_id,)}
+        strat.store.commit()
+
+        strat._fetch_offline_rest_trades = lambda _start: [
+            {
+                "trade_id": "T-UNALLOC-1",
+                "order_id": "90000112",
+                "side": "SELL",
+                "price": Decimal("45200.0"),
+                "qty": Decimal("0.004"),
+                "commission": Decimal("0"),
+                "commission_asset": "USDC",
+                "ts": t0 + timedelta(minutes=5),
+                "time_ms": int((t0 + timedelta(minutes=5)).timestamp() * 1000),
+            }
+        ]
+
+        strat._reconcile_offline_fills_via_rest(ex_qty=Decimal("0"))
+        assert strat.core.ledger.open_lots() == []
+        assert strat.core.ledger.open_lots_qty == Decimal("0")
+        assert strat.store.has_fill_trade_id("T-UNALLOC-1")
+    finally:
+        strat.on_dispose()
+
+
+def test_reconcile_mismatch_event_is_throttled_and_resets_on_recovery():
+    """Repeated reconcile mismatches on 2s heartbeats must not flood actions/SQLite."""
+    cfg = APGConfig()
+    core = StrategyCore(cfg)
+    t0 = datetime(2026, 12, 22, 18, 0, 0, tzinfo=timezone.utc)
+    core.on_fill(
+        Fill(
+            ts=t0,
+            client_order_id="O-B1",
+            side=Side.BUY,
+            price=Decimal("45000"),
+            qty=Decimal("0.004"),
+            fee=Decimal("0"),
+            kind=OrderKind.ENTRY,
+            level=1,
+            entry_spacing=Decimal("70"),
+            order_id="O-B1",
+        )
+    )
+    core.drain_events()
+
+    # 300 heartbeats over 10 minutes with same mismatch (0.004 vs 0) -> only 3 events (t=0, 5m, 10m)
+    for sec in range(0, 601, 2):
+        assert core.reconcile(Decimal("0"), ts=t0 + timedelta(seconds=sec)) is False
+    evts = [e for e in core.drain_events() if e[1] == "reconcile_mismatch"]
+    assert len(evts) == 3
+
+    # Changing discrepancy emits immediately
+    assert core.reconcile(Decimal("0.001"), ts=t0 + timedelta(seconds=602)) is False
+    evts2 = [e for e in core.drain_events() if e[1] == "reconcile_mismatch"]
+    assert len(evts2) == 1
+
+    # Recovery resets throttle so a subsequent mismatch emits immediately
+    assert core.reconcile(Decimal("0.004"), ts=t0 + timedelta(seconds=604)) is True
+    assert core.reconcile(Decimal("0"), ts=t0 + timedelta(seconds=606)) is False
+    evts3 = [e for e in core.drain_events() if e[1] == "reconcile_mismatch"]
+    assert len(evts3) == 1
+
+
+def test_entry_order_respects_qty_change_tolerance_steps(tmp_path: Path):
+    """Resting entry orders within +-qty_change_tolerance_steps must not cancel/replace."""
+    from nautilus_trader.model.enums import OrderSide
+
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=False)
+    strat._instrument = _btcusdc_instrument()
+    strat.core.delta = Decimal("70")
+    strat.apg_config.execution.qty_change_tolerance_steps = 1  # +-0.001 BTC tolerance
+    t0 = datetime(2026, 12, 22, 18, 30, 0, tzinfo=timezone.utc)
+
+    resting = SimpleNamespace(
+        client_order_id=SimpleNamespace(value="O-E15"),
+        side=OrderSide.BUY,
+        is_reduce_only=False,
+        is_pending_cancel=False,
+        is_pending_update=False,
+        price=Decimal("43000.0"),
+        quantity=Decimal("0.013"),
+        leaves_qty=Decimal("0.013"),
+        filled_qty=Decimal("0"),
+        tags=["APG", "ENTRY", "LVL:15"],
+    )
+
+    class _Cache:
+        def orders_open(self, **_kw):
+            return [resting]
+
+        def orders_inflight(self, **_kw):
+            return []
+
+        def positions_open(self, **_kw):
+            return []
+
+    canceled: list[str] = []
+    orig_cache = type(strat).cache
+    try:
+        type(strat).cache = property(lambda _self: _Cache())
+        strat.cancel_order = lambda o: canceled.append(o.client_order_id.value)
+
+        # Delta qty = 0.001 (== 1 step <= tolerance) -> must NOT cancel
+        strat._sync_orders(
+            [OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("43000.0"), qty=Decimal("0.012"), level=15)],
+            t0,
+        )
+        assert canceled == []
+
+        # Delta qty = 0.002 (> 1 step tolerance) -> MUST cancel to replace
+        strat._sync_orders(
+            [OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("43000.0"), qty=Decimal("0.011"), level=15)],
+            t0 + timedelta(seconds=20),
+        )
+        assert canceled == ["O-E15"]
+    finally:
+        type(strat).cache = orig_cache
+        strat.on_dispose()

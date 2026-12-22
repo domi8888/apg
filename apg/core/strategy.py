@@ -123,6 +123,8 @@ class StrategyCore:
         self._shave_pool: Decimal = Decimal("0")
         self._lot_funding: dict[str, Decimal] = {}
         self._last_eval_ts: datetime | None = None
+        self._last_reconcile_mismatch_key: tuple[Decimal, Decimal] | None = None
+        self._last_reconcile_mismatch_ts: datetime | None = None
         self.effective_stress_drawdown: float = self.config.grid.stress_drawdown
         self.warmup_ready: bool = False
 
@@ -1337,16 +1339,28 @@ class StrategyCore:
 
     def reconcile(self, exchange_position_qty: Decimal, ts: datetime | None = None) -> bool:
         ok = self.ledger.is_reconciled(exchange_position_qty)
-        if not ok and ts is not None:
-            self._event(
-                ts,
-                "reconcile_mismatch",
-                {
-                    "ledger_qty": str(self.ledger.open_lots_qty),
-                    "exchange_qty": str(exchange_position_qty),
-                },
+        if ok:
+            self._last_reconcile_mismatch_key = None
+            self._last_reconcile_mismatch_ts = None
+            return True
+        if ts is not None:
+            key = (self.ledger.open_lots_qty, exchange_position_qty)
+            elapsed_ok = (
+                self._last_reconcile_mismatch_ts is None
+                or (ts - self._last_reconcile_mismatch_ts) >= timedelta(minutes=5)
             )
-        return ok
+            if key != self._last_reconcile_mismatch_key or elapsed_ok:
+                self._last_reconcile_mismatch_key = key
+                self._last_reconcile_mismatch_ts = ts
+                self._event(
+                    ts,
+                    "reconcile_mismatch",
+                    {
+                        "ledger_qty": str(self.ledger.open_lots_qty),
+                        "exchange_qty": str(exchange_position_qty),
+                    },
+                )
+        return False
 
     def position_from_lots(self) -> tuple[Decimal, Decimal]:
         """Return (total_qty, weighted_avg_entry) of open lots."""
