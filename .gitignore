@@ -1,0 +1,17 @@
+# Runtime state (SQLite WAL, snapshots, action logs, bot logs, live control files)
+runtime/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.pytest_tmp/
+.DS_Store
+
+# Private strategy configs (only the example template is tracked)
+configs/*.json
+!configs/example.json

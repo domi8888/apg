@@ -1,0 +1,42 @@
+{
+  "strategy_id": "my-apg-strategy",
+  "initial_equity": "10000",
+  "instrument": {
+    "symbol": "BTCUSDC-PERP.BINANCE",
+    "venue": "BINANCE",
+    "quote_currency": "USDC",
+    "tick_size": "0.1",
+    "step_size": "0.001",
+    "min_qty": "0.001",
+    "min_notional": "50",
+    "maker_fee_rate": "0",
+    "taker_fee_rate": "0",
+    "leverage": 1,
+    "margin_mode": "isolated",
+    "maintenance_margin_rate": "0.005"
+  },
+  "indicators": {
+    "indicator_timeframe": "5m"
+  },
+  "grid": {
+    "k_atr": 0.8,
+    "max_levels": 10,
+    "w_grid_max": 1.0,
+    "stress_drawdown": 0.15,
+    "anchor_policy": "fill_anchor"
+  },
+  "profit": {
+    "k_a": 0.6,
+    "k_sigma": 0.0,
+    "g_min": 0.001,
+    "g_max": 0.015,
+    "cost_buffer": 0.0005,
+    "tp_spacing_mult": 1.0
+  },
+  "fill_rate": {
+    "enabled": false
+  },
+  "sell_delay": {
+    "enabled": false
+  }
+}

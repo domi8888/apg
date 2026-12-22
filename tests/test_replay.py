@@ -1,0 +1,244 @@
+import math
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from apg.backtest.metrics import buy_and_hold_return, compute_metrics, fifty_fifty_return
+from apg.backtest.replay import BacktestConfig, load_1m_csv, run_backtest
+from apg.core.config import APGConfig, GridConfig, IndicatorConfig, RegimeConfig
+from apg.core.strategy import StrategyCore
+from apg.core.types import Bar
+
+T0 = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+
+def _cfg() -> APGConfig:
+    return APGConfig(
+        indicators=IndicatorConfig(indicator_timeframe="1m"),
+        regime=RegimeConfig(
+            vol_high_pct=1.01,
+            vol_extreme_pct=1.01,
+            spacing_factor_range=1.0,
+            spacing_factor_up=1.0,
+            spacing_factor_down=1.0,
+            spacing_factor_high_vol=1.0,
+            spacing_factor_extreme=1.0,
+            buy_factor_range=1.0,
+            buy_factor_up=1.0,
+            buy_factor_down=1.0,
+            buy_factor_high_vol=1.0,
+            buy_factor_extreme=1.0,
+        ),
+        grid=GridConfig(
+            fixed_delta_pct=0.005,
+            anchor_policy="fill_anchor",
+            reanchor_up_when_flat=False,
+            delta_min_ticks=1,
+            delta_min_spread_mult=0.1,
+            c_long=0.0,
+        ),
+    )
+
+
+def _warmup_bars(n: int = 90, base: float = 100.0) -> list[Bar]:
+    bars: list[Bar] = []
+    prev_close = base
+    for i in range(n):
+        px = base + 0.4 * math.sin(i / 3.0)
+        o = prev_close
+        h = max(o, px) + 0.05
+        l = min(o, px) - 0.05
+        bars.append(Bar(ts=T0 + timedelta(minutes=i), open=o, high=h, low=l, close=px, volume=1.0))
+        prev_close = px
+    return bars
+
+
+def _bar(minute: int, o: float, h: float, l: float, c: float) -> Bar:
+    return Bar(ts=T0 + timedelta(minutes=minute), open=o, high=h, low=l, close=c, volume=1.0)
+
+
+def _prewarmed_strategy(cfg: APGConfig) -> StrategyCore:
+    s = StrategyCore(cfg)
+    for b in _warmup_bars():
+        s.on_indicator_bar(b, ts_close=b.ts + timedelta(minutes=1))
+    return s
+
+
+def test_warmup_and_first_bid():
+    cfg = _cfg()
+    s = _prewarmed_strategy(cfg)
+    assert s.warmup_ready is True
+    assert s.delta is not None
+    intents = s.desired_intents()
+    assert intents, "expected buy ladder after warmup"
+    assert intents[0].price < s.last_ref_price
+
+
+def test_trade_through_vs_touch_strictness():
+    cfg = _cfg()
+    s = _prewarmed_strategy(cfg)
+    bid = s.desired_intents()[0].price
+    # low exactly equals bid, close above open so buy leg uses low
+    probe = _bar(90, o=float(bid) + 0.2, h=float(bid) + 0.3, l=float(bid), c=float(bid) + 0.2)
+    bars = _warmup_bars() + [probe]
+
+    res_touch = run_backtest(bars, cfg, BacktestConfig(fill_mode="touch"), strategy=StrategyCore(cfg))
+    res_tt = run_backtest(
+        bars, cfg, BacktestConfig(fill_mode="trade_through"), strategy=StrategyCore(cfg)
+    )
+    assert len(res_touch.fills) >= 1
+    assert len(res_tt.fills) == 0
+    assert res_touch.fills[0].price == bid
+
+
+def test_trade_through_fills_when_price_crosses():
+    cfg = _cfg()
+    s = _prewarmed_strategy(cfg)
+    bid = s.desired_intents()[0].price
+    probe = _bar(90, o=float(bid) + 0.2, h=float(bid) + 0.3, l=float(bid) - 0.2, c=float(bid) + 0.1)
+    bars = _warmup_bars() + [probe]
+    res = run_backtest(bars, cfg, BacktestConfig(fill_mode="trade_through"), strategy=StrategyCore(cfg))
+    assert len(res.fills) >= 1
+    assert res.fills[0].price == bid
+    assert res.fills[0].side.value == "BUY"
+    assert res.lots and res.lots[0]["status"] in ("OPEN", "PARTIAL")
+
+
+def test_no_same_bar_round_trip_and_exits_after_entries():
+    cfg = _cfg()
+    bars = _warmup_bars()
+    # crash bar then rally bars
+    bars.append(_bar(90, o=100.0, h=100.1, l=96.0, c=96.5))
+    for k in range(1, 40):
+        prev = 96.5 + k * 0.12
+        bars.append(_bar(90 + k, o=prev - 0.05, h=prev + 0.15, l=prev - 0.1, c=prev))
+    res = run_backtest(bars, cfg, BacktestConfig(fill_mode="touch"), strategy=StrategyCore(cfg))
+    entries = [f for f in res.fills if f.side.value == "BUY"]
+    exits = [f for f in res.fills if f.side.value == "SELL"]
+    assert entries, "expected entries on crash"
+    assert exits, "expected exits on rally"
+    entry_ts_by_lot = {l["lot_id"]: l["entry_time"] for l in res.lots}
+    for f in exits:
+        assert f.ts > entry_ts_by_lot[f.lot_id]
+    # every bar at most one fill per level
+    per_bar_level: dict[tuple, int] = {}
+    for f in entries:
+        key = (f.ts, f.level)
+        per_bar_level[key] = per_bar_level.get(key, 0) + 1
+        assert per_bar_level[key] == 1
+
+
+def test_partial_fill_slices_order_qty():
+    from decimal import Decimal
+
+    from apg.backtest.replay import SimOrder, _fill_slice
+    from apg.core.types import OrderKind, Side
+
+    order = SimOrder(
+        client_order_id="E1",
+        kind=OrderKind.ENTRY,
+        side=Side.BUY,
+        price=Decimal("99.2"),
+        qty=Decimal("6.666"),
+    )
+    s1 = _fill_slice(order, Decimal("0.001"), 0.5)
+    assert s1 == Decimal("3.333")
+    order.filled_qty += s1
+    s2 = _fill_slice(order, Decimal("0.001"), 0.5)
+    assert s2 == Decimal("3.333")
+    order.filled_qty += s2
+    assert order.remaining == Decimal("0")
+
+
+def test_partial_fill_reduces_first_fill_qty():
+    cfg = _cfg()
+    s = _prewarmed_strategy(cfg)
+    bid = s.desired_intents()[0].price
+    bars = _warmup_bars() + [
+        _bar(90, o=float(bid) + 0.2, h=float(bid) + 0.25, l=float(bid) - 0.3, c=float(bid) + 0.2)
+    ]
+    full = run_backtest(
+        bars, cfg, BacktestConfig(fill_mode="trade_through", partial_fill_fraction=1.0), strategy=StrategyCore(cfg)
+    )
+    part = run_backtest(
+        bars, cfg, BacktestConfig(fill_mode="trade_through", partial_fill_fraction=0.5), strategy=StrategyCore(cfg)
+    )
+    full_buy = [f for f in full.fills if f.side.value == "BUY"][0]
+    part_buy = [f for f in part.fills if f.side.value == "BUY"][0]
+    assert part_buy.qty < full_buy.qty
+    assert part_buy.qty * 2 <= full_buy.qty
+    assert part.lots[0]["original_qty"] == part_buy.qty
+
+
+def test_latency_delays_fills():
+    cfg = _cfg()
+    s = _prewarmed_strategy(cfg)
+    bid = s.desired_intents()[0].price
+    bars = _warmup_bars() + [
+        _bar(90, o=float(bid) + 0.2, h=float(bid) + 0.25, l=float(bid) - 0.3, c=float(bid) + 0.2)
+    ]
+    cfg_fast = _cfg()
+    cfg_fast.execution.latency_sec = 1.0
+    res_fast = run_backtest(bars, cfg_fast, BacktestConfig(fill_mode="trade_through"), strategy=StrategyCore(cfg_fast))
+    cfg_slow = _cfg()
+    cfg_slow.execution.latency_sec = 3600.0
+    res_slow = run_backtest(bars, cfg_slow, BacktestConfig(fill_mode="trade_through"), strategy=StrategyCore(cfg_slow))
+    assert len(res_fast.fills) >= 1
+    assert len(res_slow.fills) == 0
+
+
+def test_trade_start_ts_skips_warmup_trading():
+    cfg = _cfg()
+    s = _prewarmed_strategy(cfg)
+    bid = s.desired_intents()[0].price
+    bars = _warmup_bars() + [
+        _bar(90, o=float(bid) + 0.2, h=float(bid) + 0.25, l=float(bid) - 0.3, c=float(bid) + 0.2)
+    ]
+    start = bars[90].ts + timedelta(minutes=1)
+    res = run_backtest(
+        bars,
+        cfg,
+        BacktestConfig(fill_mode="trade_through", trade_start_ts=start),
+        strategy=StrategyCore(cfg),
+    )
+    # no fills during warmup bars (0..89); the probe bar is at/after start so it may fill
+    assert all(f.ts >= bars[90].ts for f in res.fills)
+    assert res.started_at is not None and res.started_at >= start
+
+
+def test_metrics_consistent_with_result():
+    cfg = _cfg()
+    bars = _warmup_bars()
+    bars.append(_bar(90, o=100.0, h=100.1, l=96.0, c=96.5))
+    for k in range(1, 30):
+        prev = 96.5 + k * 0.12
+        bars.append(_bar(90 + k, o=prev - 0.05, h=prev + 0.15, l=prev - 0.1, c=prev))
+    res = run_backtest(bars, cfg, BacktestConfig(fill_mode="touch"), strategy=StrategyCore(cfg))
+    m = compute_metrics(res).as_dict()
+    assert abs(m["final_equity"] - float(res.final_equity)) < 1e-9
+    assert abs(m["net_pnl"] - float(res.final_equity - res.initial_equity)) < 1e-9
+    assert m["fills"] == len(res.fills)
+    assert m["total_lots"] == len(res.lots)
+    assert m["max_drawdown"] >= 0
+    assert m["orders_placed"] > 0
+    assert m["notional_volume"] > 0
+    if res.fills:
+        assert m["volume_efficiency"] is not None
+
+
+def test_benchmarks():
+    assert abs(buy_and_hold_return(100.0, 110.0) - 0.1) < 1e-12
+    assert abs(fifty_fifty_return(100.0, 110.0) - 0.05) < 1e-12
+    assert buy_and_hold_return(0.0, 110.0) == 0.0
+
+
+def test_load_csv_roundtrip(workdir):
+    p = workdir / "bars.csv"
+    p.write_text(
+        "open_time,open,high,low,close,volume\n"
+        "1735689600000,100,101,99,100.5,10\n"
+        "1735689660000,100.5,102,100,101.5,12\n"
+    )
+    bars = list(load_1m_csv(p))
+    assert len(bars) == 2
+    assert bars[0].ts == T0
+    assert bars[1].close == 101.5

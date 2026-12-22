@@ -1,0 +1,181 @@
+"""Unit tests for APG V3 institutional enhancements:
+- Post-only market-price ceiling (zero GTX crossing buy intents)
+- Glitch-free ema_elastic re-anchor (min_ref cap + offset-before-compare)
+- Cumulative step quantization & weighted/two-tier sizing within strict budget
+- Zero-loss basket & top-pair recycle exits (strictly positive net realized PnL)
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from apg.backtest.replay import BacktestConfig, run_backtest
+from apg.core.config import APGConfig
+from apg.core.grid import calculate_grid
+from apg.core.strategy import StrategyCore
+from apg.core.types import Bar, Fill, OrderKind, Side
+from helpers import make_test_config
+
+
+def test_post_only_market_price_ceiling_filters_crossed_bids() -> None:
+    cfg = make_test_config()
+    cfg.grid.post_only_use_market_price = True
+    grid = calculate_grid(
+        anchor=Decimal("45000"),
+        price=Decimal("44950"),       # 5m smoothed ref price
+        delta=Decimal("60"),
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg.grid,
+        instrument=cfg.instrument,
+        market_price=Decimal("44850"),  # 1m real-time price dropped faster
+    )
+    assert grid.levels
+    assert all(lv.price < Decimal("44850") for lv in grid.levels)
+
+
+def test_cumulative_quantization_recovers_truncation_within_budget() -> None:
+    cfg = make_test_config()
+    # At BTC=85000, uniform q_notional ~232 USDC = 0.00273 BTC -> floor loses 27%
+    px = Decimal("85000")
+    delta = Decimal("119")  # 0.14%
+    g_floor = calculate_grid(
+        anchor=px,
+        price=px,
+        delta=delta,
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg.grid,
+        instrument=cfg.instrument,
+    )
+    notional_floor = sum((lv.qty * lv.price for lv in g_floor.levels), Decimal("0"))
+
+    cfg_cum = cfg.model_copy(deep=True)
+    cfg_cum.grid.cumulative_quantization = True
+    g_cum = calculate_grid(
+        anchor=px,
+        price=px,
+        delta=delta,
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg_cum.grid,
+        instrument=cfg_cum.instrument,
+    )
+    notional_cum = sum((lv.qty * lv.price for lv in g_cum.levels), Decimal("0"))
+    assert notional_cum > notional_floor * Decimal("1.15")
+    assert notional_cum <= Decimal("6000")
+
+
+def test_front_loaded_and_two_tier_weights_preserve_total_budget() -> None:
+    cfg = make_test_config()
+    cfg.grid.cumulative_quantization = True
+    cfg.grid.level_weight_factor = 0.92
+    cfg.grid.near_field_levels = 6
+    cfg.grid.near_field_weight_mult = 1.6
+    px = Decimal("45000")
+    grid = calculate_grid(
+        anchor=px,
+        price=px,
+        delta=Decimal("63"),
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg.grid,
+        instrument=cfg.instrument,
+    )
+    assert grid.levels[0].qty >= grid.levels[-1].qty
+    total_notional = sum((lv.qty * lv.price for lv in grid.levels), Decimal("0"))
+    assert total_notional <= Decimal("6000")
+
+
+def test_ema_elastic_min_ref_prevents_downtrend_up_yank_and_thrashing() -> None:
+    cfg = make_test_config()
+    cfg.grid.reanchor_up_use_min_ref = True
+    cfg.grid.anchor_ema_bars = 20
+    core = StrategyCore(cfg)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    # Warm up at 50,000 then drop price to 48,500 while slow EMA is still ~49,700
+    for i in range(40):
+        px = 50000.0 if i < 35 else 48500.0
+        b = Bar(ts=t0 + timedelta(minutes=5 * i), open=px, high=px + 30, low=px - 30, close=px, volume=10.0)
+        core.on_indicator_bar(b)
+    # Reset anchor at current pullback as window start does
+    core.anchor_price = None
+    core._update_anchor(core.last_ref_price, core.delta, t0 + timedelta(minutes=200))
+    init_anchor = core.anchor_price
+    assert init_anchor is not None and init_anchor <= Decimal("48750")
+    core.drain_events()
+    # Feed more bars at 48,500 while slow EMA > 49,000: must NOT yank anchor up
+    for j in range(10):
+        b = Bar(ts=t0 + timedelta(minutes=205 + 5 * j), open=48500.0, high=48520.0, low=48480.0, close=48500.0, volume=10.0)
+        core.on_indicator_bar(b)
+    up_events = [e for e in core.drain_events() if e[1] == "anchor_ema_up"]
+    assert len(up_events) == 0
+    assert core.anchor_price <= Decimal("48750")
+
+
+def test_basket_and_top_pair_recycle_strictly_positive_net_profit() -> None:
+    for mode in ("full", "top_pair"):
+        cfg = make_test_config()
+        cfg.profit.basket_recycle_mode = mode
+        cfg.profit.basket_start_util = 0.20
+        cfg.profit.basket_min_lots = 3
+        cfg.profit.basket_keep_near_lots = 1
+        cfg.profit.basket_tp_base_pct = 0.004
+        cfg.profit.basket_tp_min_pct = 0.002
+        cfg.profit.basket_bot_per_top = 2
+        core = StrategyCore(cfg)
+        t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        # Warm up indicators so desired_intents activates
+        cfg.indicators.vol_percentile_window = 20
+        core = StrategyCore(cfg)
+        for i in range(40):
+            b = Bar(ts=t0 + timedelta(minutes=5 * i), open=45000.0, high=45100.0, low=44900.0, close=45000.0, volume=10.0)
+            core.on_indicator_bar(b)
+        core.on_price(t0 + timedelta(minutes=200), 42000.0)
+
+        # Open 5 lots totaling > 20% of 6000 (= 1200 USDC): 5 * 0.008 * ~43.5k ≈ 1740 USDC
+        prices = [Decimal("45000"), Decimal("44400"), Decimal("43600"), Decimal("42800"), Decimal("42000")]
+        for idx, px in enumerate(prices, start=1):
+            core.on_fill(
+                Fill(
+                    ts=t0 + timedelta(minutes=200 + idx),
+                    client_order_id=f"E{idx}",
+                    side=Side.BUY,
+                    price=px,
+                    qty=Decimal("0.008"),
+                    fee=Decimal("0"),
+                    kind=OrderKind.ENTRY,
+                    level=idx,
+                    entry_spacing=Decimal("100"),
+                    order_id=f"E{idx}",
+                )
+            )
+        intents = [i for i in core.desired_intents() if i.kind is OrderKind.EXIT]
+        multi = [i for i in intents if i.lot_ids and len(i.lot_ids) > 1]
+        assert multi, f"expected multi-lot recycle order in mode={mode}"
+        for mi in multi:
+            lots = [core.ledger.lots[lid] for lid in mi.lot_ids]
+            cost = sum((l.remaining_qty * l.entry_price for l in lots), Decimal("0"))
+            revenue = mi.qty * mi.price
+            assert revenue > cost * Decimal("1.0019"), "combined exit must lock in strictly positive profit"
+

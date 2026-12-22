@@ -1,0 +1,316 @@
+"""Unit tests for APG V2 adaptive unified upgrades."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from apg.core.config import APGConfig, FillRateConfig, GridConfig, InstrumentConfig, RiskConfig
+from apg.core.fill_rate import FillRateController
+from apg.core.grid import calculate_grid, compute_delta
+from apg.core.regime import Regime
+from apg.core.risk import AccountState, RiskEngine, RiskInputs
+from apg.core.strategy import StrategyCore
+from apg.core.types import Bar, Fill, OrderKind, RiskState, Side
+from helpers import make_test_config
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def test_fill_rate_low_fill_tighten_on_zero_fills():
+    cfg = FillRateConfig(
+        enabled=True,
+        allow_low_fill_tighten=True,
+        window_minutes=120,
+        min_sample=3,
+        f_target_per_hour=2.0,
+        c_min=0.6,
+        c_max=1.0,
+        tighten_step=0.10,
+        cooldown_minutes=30,
+    )
+    ctrl = FillRateController(cfg)
+
+    def _profit(s: float) -> float:
+        return s / 50000.0 - 0.0002
+
+    # First call starts clock; before window_minutes elapses, 0 fills should not tighten yet
+    f0 = ctrl.update(T0, [], 200.0, 1.0, 50.0, 1000.0, _profit, 0.001)
+    assert f0 == 1.0
+    f1 = ctrl.update(T0 + timedelta(minutes=60), [], 200.0, 1.0, 50.0, 1000.0, _profit, 0.001)
+    assert f1 == 1.0
+
+    # After full window_minutes with 0 fills, controller tightens by tighten_step (10% -> 0.9)
+    f2 = ctrl.update(T0 + timedelta(minutes=120), [], 200.0, 1.0, 50.0, 1000.0, _profit, 0.001)
+    assert abs(f2 - 0.9) < 1e-9
+    assert ctrl.history[-1].reason == "tighten"
+    assert ctrl.history[-1].window_fills == 0
+
+
+def test_compute_delta_with_pct_floor_inv_and_weekend():
+    cfg = GridConfig(k_atr=0.5, delta_min_pct=0.002, delta_max_pct=0.02, c_long=0.0)
+    inst = InstrumentConfig()
+    # ATR tiny -> clamped to delta_min_pct * price = 0.002 * 50000 = 100
+    d_floor, _, dmin, _ = compute_delta(
+        atr=10.0, price=50000.0, fill_factor=1.0, regime_factor=1.0,
+        avg_spread=1.0, sigma_long=0.0, config=cfg, instrument=inst,
+    )
+    assert float(dmin) == 100.0
+    assert float(d_floor) == 100.0
+
+    # Normal ATR -> inv_factor and weekend_factor scale cleanly
+    d_base, *_ = compute_delta(
+        atr=400.0, price=50000.0, fill_factor=1.0, regime_factor=1.0,
+        avg_spread=1.0, sigma_long=0.0, config=cfg, instrument=inst,
+        inv_factor=1.0, weekend_factor=1.0,
+    )
+    d_scaled, *_ = compute_delta(
+        atr=400.0, price=50000.0, fill_factor=1.0, regime_factor=1.0,
+        avg_spread=1.0, sigma_long=0.0, config=cfg, instrument=inst,
+        inv_factor=1.5, weekend_factor=0.8,
+    )
+    assert abs(float(d_scaled) - float(d_base) * 1.2) < 1e-4
+
+
+def test_progressive_grid_risk_budget_and_price_dedup():
+    cfg = GridConfig(
+        w_grid_max=1.0,
+        stress_drawdown=0.15,
+        grid_bottom_drawdown=0.25,
+        level_spacing_growth=0.10,
+        max_levels=45,
+        inventory_decay=False,
+        price_dedup_gap_frac=0.70,
+        min_order_notional_floor=True,
+    )
+    inst = InstrumentConfig(min_notional=Decimal("50"))
+    res = calculate_grid(
+        anchor=Decimal("50000"),
+        price=Decimal("50000"),
+        delta=Decimal("100"),  # 0.20% first step
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg,
+        instrument=inst,
+    )
+    # Progressive steps strictly grow across deeper levels
+    assert len(res.levels) >= 15
+    assert res.levels[0].spacing == Decimal("100")
+    assert res.levels[5].spacing > res.levels[0].spacing
+    assert sum(l.qty * l.price for l in res.levels) <= Decimal("6000")
+    # Deepest bid stays above structural floor anchor * (1 - 0.25) = 37500
+    assert all(l.price >= Decimal("37500") for l in res.levels)
+
+    # Price dedup skips levels near an open lot price even if delta changes
+    occupied_price = res.levels[0].price
+    res_dedup = calculate_grid(
+        anchor=Decimal("50000"),
+        price=Decimal("50000"),
+        delta=Decimal("105"),  # shifted delta
+        equity=Decimal("6000"),
+        position_qty=Decimal("0.005"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.05,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg,
+        instrument=inst,
+        open_lot_prices=[occupied_price],
+    )
+    assert all(abs(l.price - occupied_price) >= l.spacing * Decimal("0.70") for l in res_dedup.levels)
+
+
+def test_min_order_notional_floor_prevents_zero_quantization():
+    cfg = GridConfig(
+        w_grid_max=1.0,
+        stress_drawdown=0.18,
+        inventory_decay=False,
+        min_order_notional_floor=True,
+    )
+    inst = InstrumentConfig(min_notional=Decimal("50"), step_size=Decimal("0.001"))
+    # q_notional = 6000 * 100 / (0.18 * 80000) = 41.67 USDC -> qty_raw ~ 0.00052 < 0.001
+    res = calculate_grid(
+        anchor=Decimal("80000"),
+        price=Decimal("80000"),
+        delta=Decimal("100"),
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=0.8,
+        risk_buy_factor=1.0,
+        config=cfg,
+        instrument=inst,
+    )
+    assert len(res.levels) > 0
+    assert res.levels[0].qty == Decimal("0.001")
+    assert res.levels[0].qty * Decimal("80000") >= inst.min_notional
+
+
+def test_risk_extreme_vol_atr_guard():
+    eng = RiskEngine(
+        RiskConfig(high_risk_vol_percentile=0.95, extreme_vol_min_atr_ratio=0.015),
+        GridConfig(),
+        InstrumentConfig(),
+    )
+    acc = AccountState(
+        equity=Decimal("6000"),
+        available_margin=Decimal("5500"),
+        position_qty=Decimal("0"),
+        avg_entry_price=Decimal("0"),
+        mark_price=Decimal("50000"),
+        initial_equity=Decimal("6000"),
+    )
+    # High percentile (0.98) but small absolute ATR (0.004 < 0.015) -> does NOT trigger extreme_vol HIGH_RISK
+    ev_calm = eng.evaluate(
+        RiskInputs(
+            account=acc,
+            close_price=Decimal("50000"),
+            grid_bottom=Decimal("35000"),
+            daily_atr=Decimal("1500"),
+            vol_percentile=0.98,
+            regime=Regime.EXTREME_VOL,
+            atr_ratio=0.004,
+        )
+    )
+    assert "extreme_vol" not in ev_calm.reasons
+    assert ev_calm.state is not RiskState.HIGH_RISK
+
+    # High percentile AND huge absolute ATR (0.02 >= 0.015) -> triggers HIGH_RISK
+    ev_crash = eng.evaluate(
+        RiskInputs(
+            account=acc,
+            close_price=Decimal("50000"),
+            grid_bottom=Decimal("35000"),
+            daily_atr=Decimal("1500"),
+            vol_percentile=0.98,
+            regime=Regime.EXTREME_VOL,
+            atr_ratio=0.02,
+        )
+    )
+    assert "extreme_vol" in ev_crash.reasons
+    assert ev_crash.state is RiskState.HIGH_RISK
+
+
+def test_ema_elastic_anchor_locks_with_inventory_and_tracks_ema_when_flat():
+    cfg = make_test_config()
+    cfg.grid.anchor_ema_bars = 10
+    cfg.grid.reanchor_up_threshold_delta = 1.0
+    cfg.grid.reanchor_up_offset_pct = 0.0
+    core = StrategyCore(cfg)
+
+    # Feed 40 steady bars at 50000 to warm up
+    ts = T0
+    for _ in range(40):
+        core.on_indicator_bar(Bar(ts=ts, open=50000, high=50150, low=49850, close=50000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core.warmup_ready
+    anchor_initial = core.anchor_price
+    assert anchor_initial is not None
+
+    # Open a lot -> anchor must stay LOCKED even if price & slow EMA surge
+    core.on_fill(
+        Fill(
+            ts=ts,
+            client_order_id="E1",
+            side=Side.BUY,
+            price=Decimal("49800"),
+            qty=Decimal("0.004"),
+            kind=OrderKind.ENTRY,
+            level=1,
+            entry_spacing=Decimal("100"),
+            order_id="E1",
+        )
+    )
+    for _ in range(30):
+        core.on_indicator_bar(Bar(ts=ts, open=54000, high=54150, low=53850, close=54000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core.anchor_price == anchor_initial
+
+    # Close the lot -> now flat -> anchor tracks slow EMA upward cleanly
+    lot_id = core.ledger.open_lots()[0].lot_id
+    core.on_fill(
+        Fill(
+            ts=ts,
+            client_order_id="X1",
+            side=Side.SELL,
+            price=Decimal("54000"),
+            qty=Decimal("0.004"),
+            kind=OrderKind.EXIT,
+            lot_id=lot_id,
+            order_id="X1",
+        )
+    )
+    core.on_indicator_bar(Bar(ts=ts, open=54000, high=54150, low=53850, close=54000), ts_close=ts + timedelta(minutes=5))
+    assert core.anchor_price > anchor_initial
+
+
+def test_runner_lot_retains_dip_inventory_above_anchor_and_respects_cap():
+    cfg = make_test_config()
+    cfg.grid.anchor_ema_bars = 10
+    cfg.profit.runner_enabled = True
+    cfg.profit.runner_min_drop_pct = 0.02
+    cfg.profit.runner_level_mod = 3
+    cfg.profit.runner_max_budget_frac = 0.15  # 6000 * 0.15 = 900 USDC cap
+    cfg.profit.runner_target_mode = "anchor_plus_ladder"
+    cfg.profit.runner_tp_base_pct = 0.01  # +1% above anchor -> 45450
+    cfg.profit.runner_tp_step_pct = 0.015  # +2.5% -> 46125, +4.0% -> 46800
+    cfg.profit.runner_tp_max_above_anchor_pct = 0.05  # cap 47250
+    cfg.profit.runner_allow_reanchor_when_only_runners = True
+    core = StrategyCore(cfg)
+
+    ts = T0
+    for _ in range(30):
+        core.on_indicator_bar(Bar(ts=ts, open=45000, high=45100, low=44900, close=45000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    core.anchor_price = Decimal("45000")
+
+    # Shallow level (level=3, drop=0.5% < 2%) -> NOT a runner
+    lot_shallow = core.on_fill(
+        Fill(ts=ts, client_order_id="E1", side=Side.BUY, price=Decimal("44775"), qty=Decimal("0.005"),
+             kind=OrderKind.ENTRY, level=3, entry_spacing=Decimal("100"), order_id="E1")
+    )
+    assert lot_shallow is not None and not lot_shallow.is_runner
+
+    # Deep level (level=6, drop=4% >= 2%) -> Runner #1, targets 45000 * 1.01 = 45450
+    lot_r1 = core.on_fill(
+        Fill(ts=ts, client_order_id="E2", side=Side.BUY, price=Decimal("43200"), qty=Decimal("0.010"),
+             kind=OrderKind.ENTRY, level=6, entry_spacing=Decimal("200"), order_id="E2")
+    )
+    assert lot_r1 is not None and lot_r1.is_runner
+    assert abs(float(lot_r1.target_price) - 45450.0) <= 0.2
+
+    # Deep level (level=9, drop=6.7% >= 2%) -> Runner #2, targets 45000 * 1.025 = 46125
+    lot_r2 = core.on_fill(
+        Fill(ts=ts, client_order_id="E3", side=Side.BUY, price=Decimal("42000"), qty=Decimal("0.010"),
+             kind=OrderKind.ENTRY, level=9, entry_spacing=Decimal("250"), order_id="E3")
+    )
+    assert lot_r2 is not None and lot_r2.is_runner
+    assert abs(float(lot_r2.target_price) - 46125.0) <= 0.2
+
+    # Runner #3 would push runner notional = 432 + 420 + 410 = 1262 > 900 cap -> normal lot instead!
+    lot_capped = core.on_fill(
+        Fill(ts=ts, client_order_id="E4", side=Side.BUY, price=Decimal("41000"), qty=Decimal("0.010"),
+             kind=OrderKind.ENTRY, level=12, entry_spacing=Decimal("300"), order_id="E4")
+    )
+    assert lot_capped is not None and not lot_capped.is_runner
+    assert lot_capped.target_price < Decimal("45000")
+
+    # Close the two normal lots; only runners remain -> ema_elastic allows anchor to track upward
+    for l in (lot_shallow, lot_capped):
+        core.on_fill(
+            Fill(ts=ts, client_order_id=f"X_{l.lot_id}", side=Side.SELL, price=Decimal("45000"),
+                 qty=l.remaining_qty, kind=OrderKind.EXIT, lot_id=l.lot_id, order_id=f"X_{l.lot_id}")
+        )
+    for _ in range(25):
+        core.on_indicator_bar(Bar(ts=ts, open=47000, high=47100, low=46900, close=47000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core.anchor_price > Decimal("45000")
+

@@ -1,0 +1,343 @@
+"""Dynamic buy grid calculation (doc section 6)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from apg.core.config import GridConfig, InstrumentConfig
+from apg.core.types import quantize_down, quantize_up, to_decimal
+
+
+def _clamp(value: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
+    return max(lo, min(hi, value))
+
+
+@dataclass(frozen=True)
+class GridLevel:
+    level: int
+    price: Decimal
+    qty: Decimal
+    spacing: Decimal
+
+
+@dataclass
+class GridResult:
+    delta: Decimal
+    delta_base: Decimal
+    delta_min: Decimal
+    delta_max: Decimal
+    levels: list[GridLevel] = field(default_factory=list)
+    q_notional: Decimal = Decimal("0")
+    inventory_factor: Decimal = Decimal("0")
+    inventory_utilization: float = 0.0
+    budget: Decimal = Decimal("0")
+    remaining_budget: Decimal = Decimal("0")
+
+
+def compute_delta(
+    atr: float,
+    price: float,
+    fill_factor: float,
+    regime_factor: float,
+    avg_spread: float,
+    sigma_long: float,
+    config: GridConfig,
+    instrument: InstrumentConfig,
+    inv_factor: float = 1.0,
+    weekend_factor: float = 1.0,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """Return (delta, delta_base, delta_min, delta_max).
+
+    delta = clamp(delta_min, delta_max, k_ATR * ATR * fill_factor * regime_factor * inv_factor * weekend_factor)
+    delta_min = max(spread_mult * avg_spread, min_ticks * tick, c_long * sigma_long * price, delta_min_pct * price)
+    """
+    if price <= 0:
+        raise ValueError("price must be positive")
+    tick = float(instrument.tick_size)
+    base = config.k_atr * atr
+    spread_floor = config.delta_min_spread_mult * avg_spread
+    tick_floor = config.delta_min_ticks * tick
+    long_floor = config.c_long * sigma_long * price
+    pct_floor = config.delta_min_pct * price
+    delta_min = max(spread_floor, tick_floor, long_floor, pct_floor)
+    delta_max = config.delta_max_pct * price
+    if delta_min > delta_max:
+        delta_min = delta_max
+    raw = base * fill_factor * regime_factor * inv_factor * weekend_factor
+    delta = _clamp(to_decimal(raw), to_decimal(delta_min), to_decimal(delta_max))
+    return (
+        delta.quantize(Decimal("0.000001")),
+        to_decimal(base),
+        to_decimal(delta_min),
+        to_decimal(delta_max),
+    )
+
+
+def calculate_grid(
+    anchor: Decimal,
+    price: Decimal,
+    delta: Decimal,
+    equity: Decimal,
+    position_qty: Decimal,
+    open_buy_qty: Decimal,
+    open_buy_notional: Decimal,
+    inventory_utilization: float,
+    regime_buy_factor: float,
+    risk_buy_factor: float,
+    config: GridConfig,
+    instrument: InstrumentConfig,
+    occupied_levels: set[int] | None = None,
+    open_lot_prices: list[Decimal] | None = None,
+    sizing_delta: Decimal | None = None,
+    market_price: Decimal | None = None,
+    stress_drawdown_override: float | None = None,
+    position_cost: Decimal | None = None,
+) -> GridResult:
+    """Build buy ladder Bid_i = anchor - i*delta with risk-budget sizing.
+
+    ``occupied_levels`` are grid levels whose slot is currently held by an open lot;
+    they are skipped so a level is re-armed only after its lot is sold.
+    """
+    tick = instrument.tick_size
+    step = instrument.step_size
+    if price <= 0 or equity <= 0 or delta <= 0:
+        return GridResult(
+            delta=delta,
+            delta_base=Decimal("0"),
+            delta_min=Decimal("0"),
+            delta_max=Decimal("0"),
+            inventory_utilization=inventory_utilization,
+        )
+
+    budget = equity * to_decimal(config.w_grid_max)
+    eff_d = stress_drawdown_override if (stress_drawdown_override is not None and stress_drawdown_override > 0) else config.stress_drawdown
+    stress_drawdown = to_decimal(eff_d)
+    eff_sizing_delta = sizing_delta if (sizing_delta is not None and sizing_delta > 0) else delta
+    growth = config.level_spacing_growth
+    if growth > 0.0:
+        r = float(eff_sizing_delta / price)
+        d_f = float(stress_drawdown)
+        if r > 0.0 and d_f > 0.0:
+            n_eff = math.log1p(d_f * growth / r) / math.log1p(growth)
+            q_notional = budget / to_decimal(max(1.0, n_eff))
+        else:
+            q_notional = Decimal("0")
+    else:
+        q_notional = budget * eff_sizing_delta / (stress_drawdown * price)
+    qty_base = q_notional / price
+
+    inv = max(0.0, min(1.0, inventory_utilization))
+    if not config.inventory_decay:
+        inv_factor_f = 1.0
+    elif inv <= 0.0:
+        inv_factor_f = 1.0
+    else:
+        inv_factor_f = max(0.0, 1.0 - inv ** config.beta)
+    inv_factor = to_decimal(inv_factor_f)
+
+    qty_raw = (
+        qty_base
+        * inv_factor
+        * to_decimal(max(0.0, regime_buy_factor))
+        * to_decimal(max(0.0, risk_buy_factor))
+    )
+    max_single_qty = budget * to_decimal(config.max_single_order_notional_frac) / price
+    qty_raw = min(qty_raw, max_single_qty)
+    qty = quantize_down(qty_raw, step)
+    if config.fixed_qty is not None:
+        # 固定数量模式：小单无法再按库存因子细分（0.002 会被取整成 0.001），
+        # 库存控制交给风险预算上限；只按状态机/风控买入因子缩放
+        factor = to_decimal(max(0.0, regime_buy_factor)) * to_decimal(max(0.0, risk_buy_factor))
+        qty = quantize_down(to_decimal(config.fixed_qty) * factor, step)
+
+    position_notional = position_cost if (position_cost is not None and config.budget_uses_realized_equity) else (position_qty * price)
+    remaining_budget = max(Decimal("0"), budget - position_notional - open_buy_notional)
+
+    if (
+        config.min_order_notional_floor
+        and config.fixed_qty is None
+        and qty_raw > 0
+        and remaining_budget >= instrument.min_notional
+        and (qty < instrument.min_qty or qty * price < instrument.min_notional)
+    ):
+        min_for_notional = quantize_up(instrument.min_notional / price, step)
+        floor_qty = max(instrument.min_qty, min_for_notional)
+        if floor_qty <= max_single_qty and floor_qty * price <= remaining_budget:
+            qty = floor_qty
+
+    result = GridResult(
+        delta=delta,
+        delta_base=Decimal("0"),
+        delta_min=Decimal("0"),
+        delta_max=Decimal("0"),
+        q_notional=q_notional,
+        inventory_factor=inv_factor,
+        inventory_utilization=inv,
+        budget=budget,
+        remaining_budget=remaining_budget,
+    )
+
+    use_weighted = (
+        config.fixed_qty is None
+        and (
+            config.cumulative_quantization
+            or config.level_weight_factor != 1.0
+            or (config.near_field_levels > 0 and config.near_field_weight_mult != 1.0)
+        )
+    )
+
+    if remaining_budget <= 0:
+        return result
+    if not use_weighted and (qty < instrument.min_qty or qty * price < instrument.min_notional):
+        return result
+
+    eff_ceiling = price
+    if config.post_only_use_market_price and market_price is not None and market_price > 0:
+        eff_ceiling = min(price, market_price)
+
+    buy_scale_f = (
+        float(inv_factor)
+        * max(0.0, regime_buy_factor)
+        * max(0.0, risk_buy_factor)
+    )
+    budget_f = float(budget)
+    max_single_notional_f = budget_f * float(config.max_single_order_notional_frac)
+    max_single_notional = budget * to_decimal(config.max_single_order_notional_frac)
+    step_f = float(step)
+    level_notionals_f: list[float] = []
+    if use_weighted:
+        r_f = float(eff_sizing_delta / price)
+        d_f = float(stress_drawdown)
+        if r_f > 0.0 and d_f > 0.0:
+            if growth > 0.0:
+                n_eff_w = max(1.0, math.log1p(d_f * growth / r_f) / math.log1p(growth))
+            else:
+                n_eff_w = max(1.0, d_f / r_f)
+        else:
+            n_eff_w = 1.0
+        m_cov = max(1, min(config.max_levels, int(math.ceil(n_eff_w))))
+        frac_last = max(0.0, min(1.0, n_eff_w - (m_cov - 1)))
+        if frac_last <= 0.0:
+            frac_last = 1.0
+        wf = max(0.05, float(config.level_weight_factor))
+        nf_lvls = max(0, int(config.near_field_levels))
+        nf_mult = max(0.05, float(config.near_field_weight_mult))
+        raw_weights: list[float] = []
+        w_cur = 1.0
+        for lv in range(1, config.max_levels + 1):
+            w = w_cur * nf_mult if lv <= nf_lvls else w_cur
+            raw_weights.append(w)
+            w_cur *= wf
+        w_norm = sum(raw_weights[: m_cov - 1]) + frac_last * raw_weights[m_cov - 1]
+        if w_norm <= 0.0:
+            w_norm = 1.0
+        scale_over_norm = budget_f * buy_scale_f / w_norm
+        for w in raw_weights:
+            b_lv = w * scale_over_norm
+            level_notionals_f.append(b_lv if b_lv < max_single_notional_f else max_single_notional_f)
+
+    cum_raw_steps_f = 0.5 if config.cumulative_quantization else 0.0
+    prev_q_steps = 0
+
+    def _qty_for_level(lv: int, bid_px: Decimal) -> Decimal:
+        nonlocal cum_raw_steps_f, prev_q_steps
+        if not use_weighted:
+            return qty
+        notional_lv_f = level_notionals_f[lv - 1]
+        bid_f = float(bid_px)
+        if notional_lv_f <= 0.0 or bid_f <= 0.0:
+            return Decimal("0")
+        q_raw_steps = (notional_lv_f / bid_f) / step_f
+        if config.cumulative_quantization:
+            cum_raw_steps_f += q_raw_steps
+            new_q_steps = int(math.floor(cum_raw_steps_f + 1e-12))
+            diff_steps = new_q_steps - prev_q_steps
+            prev_q_steps = new_q_steps
+            return Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
+        q_steps = int(math.floor(q_raw_steps + 1e-12))
+        q_lv = Decimal(q_steps) * step
+        if (
+            config.min_order_notional_floor
+            and q_raw_steps > 0.0
+            and (q_lv < instrument.min_qty or q_lv * bid_px < instrument.min_notional)
+        ):
+            min_for_not = quantize_up(instrument.min_notional / bid_px, step)
+            floor_q = max(instrument.min_qty, min_for_not)
+            if floor_q * bid_px <= max_single_notional:
+                q_lv = floor_q
+        return q_lv
+
+    occupied = occupied_levels or set()
+    lot_prices = open_lot_prices or []
+    lot_prices_f = [float(ep) for ep in lot_prices]
+    dedup_frac = to_decimal(config.price_dedup_gap_frac) if config.price_dedup_gap_frac > 0 else Decimal("0")
+    min_bid_floor = (
+        anchor * (Decimal("1") - to_decimal(config.grid_bottom_drawdown))
+        if config.grid_bottom_drawdown is not None and config.grid_bottom_drawdown > 0
+        else Decimal("0")
+    )
+    used = Decimal("0")
+    if growth > 0.0:
+        g_dec = to_decimal(growth)
+        one_plus_g = Decimal("1") + g_dec
+        cum_offset = Decimal("0")
+        step_k = delta
+        for level in range(1, config.max_levels + 1):
+            cum_offset += step_k
+            raw_price = anchor - cum_offset
+            cur_step = step_k
+            step_k = (step_k * one_plus_g).quantize(Decimal("0.000001"))
+            bid = quantize_down(raw_price, tick)
+            if bid <= 0:
+                break
+            if min_bid_floor > 0 and bid < min_bid_floor:
+                break
+            lvl_qty = _qty_for_level(level, bid)
+            if dedup_frac <= 0 and level in occupied:
+                continue
+            if bid >= eff_ceiling:
+                continue
+            if use_weighted and (lvl_qty < instrument.min_qty or lvl_qty * bid < instrument.min_notional):
+                continue
+            if dedup_frac > 0 and lot_prices_f:
+                dedup_gap_f = float(cur_step) * float(dedup_frac)
+                bid_f = float(bid)
+                if any(abs(bid_f - ep_f) < dedup_gap_f for ep_f in lot_prices_f):
+                    continue
+            order_notional = lvl_qty * bid
+            if used + order_notional > remaining_budget:
+                break
+            result.levels.append(GridLevel(level=level, price=bid, qty=lvl_qty, spacing=cur_step))
+            used += order_notional
+    else:
+        dedup_gap = delta * dedup_frac if dedup_frac > 0 else Decimal("0")
+        start_level = 1
+        if not use_weighted and anchor > eff_ceiling and delta > 0:
+            skip_above = int((anchor - eff_ceiling) // delta)
+            if skip_above > 1:
+                start_level = skip_above
+        for level in range(start_level, config.max_levels + 1):
+            raw_price = anchor - delta * level
+            bid = quantize_down(raw_price, tick)
+            if bid <= 0:
+                break
+            if min_bid_floor > 0 and bid < min_bid_floor:
+                break
+            lvl_qty = _qty_for_level(level, bid)
+            if dedup_frac <= 0 and level in occupied:
+                continue
+            # 买单必须严格低于当前参考价/市价，避免 post-only 被拒或变成 taker
+            if bid >= eff_ceiling:
+                continue
+            if use_weighted and (lvl_qty < instrument.min_qty or lvl_qty * bid < instrument.min_notional):
+                continue
+            if dedup_gap > 0 and any(abs(bid - ep) < dedup_gap for ep in lot_prices):
+                continue
+            order_notional = lvl_qty * bid
+            if used + order_notional > remaining_budget:
+                break
+            result.levels.append(GridLevel(level=level, price=bid, qty=lvl_qty, spacing=delta))
+            used += order_notional
+    return result
