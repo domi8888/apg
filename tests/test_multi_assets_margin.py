@@ -102,10 +102,11 @@ def test_cross_mode_uses_rest_account_margin_and_caches(monkeypatch):
     monkeypatch.setattr(strategy_mod, "fetch_account_margin", fake_fetch)
     with tempfile.TemporaryDirectory() as tmp:
         strat = _make_strategy(Path(tmp), margin_mode="cross")
+        strat._refresh_exchange_margin_once()
         total, avail = strat._exchange_account_balances()
         assert total == Decimal("3712.94778676")
         assert avail == Decimal("3712.94778676")
-        # 第二次调用命中缓存，不重复打 REST
+        # _exchange_account_balances 只读缓存，不重复打 REST
         strat._exchange_account_balances()
         assert calls == ["live"]
 
@@ -120,3 +121,30 @@ def test_isolated_mode_does_not_call_rest(monkeypatch):
         strat = _make_strategy(Path(tmp), margin_mode="isolated")
         total, avail = strat._exchange_account_balances()
         assert total is None and avail is None
+
+
+def test_step_cycle_is_not_reentrant(monkeypatch):
+    from datetime import datetime, timezone
+
+    with tempfile.TemporaryDirectory() as tmp:
+        strat = _make_strategy(Path(tmp), margin_mode="cross")
+        calls = []
+
+        def inner(now):
+            calls.append(now)
+            if len(calls) == 1:
+                strat._step_cycle(now)
+
+        monkeypatch.setattr(strat, "_step_cycle_inner", inner)
+        now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+        strat._step_cycle(now)
+        assert len(calls) == 2
+
+
+def test_pending_submit_slots_released_on_event():
+    with tempfile.TemporaryDirectory() as tmp:
+        strat = _make_strategy(Path(tmp), margin_mode="cross")
+        strat._pending_submit_slots["O-1"] = "E:2"
+        assert strat._pending_submit_slots == {"O-1": "E:2"}
+        strat._release_pending_submit("O-1")
+        assert strat._pending_submit_slots == {}

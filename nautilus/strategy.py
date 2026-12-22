@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -131,6 +132,12 @@ class APGNautilusStrategy(Strategy):
         self._exchange_margin_cache: dict[str, Decimal] | None = None
         self._exchange_margin_cache_ts: float = 0.0
         self._exchange_margin_refresh_sec: float = 10.0
+        self._exchange_margin_lock = threading.Lock()
+        self._exchange_margin_stop = threading.Event()
+        self._exchange_margin_thread: threading.Thread | None = None
+        self._cycle_running: bool = False
+        self._cycle_again: bool = False
+        self._pending_submit_slots: dict[str, str] = {}
         self._quote_currency = Currency.from_str(self.apg_config.instrument.quote_currency)
 
     # ------------------------------------------------------------------ lifecycle
@@ -151,6 +158,9 @@ class APGNautilusStrategy(Strategy):
         # Persist active config and restore prior open lots + anchor if restarting
         self.store.save_config(self.apg_config.strategy_id, self.apg_config.model_dump(mode="json"))
         self._refresh_control(initial=True)
+        if self.apg_config.instrument.margin_mode == "cross":
+            self._refresh_exchange_margin_once()
+            self._start_exchange_margin_thread()
 
         saved_lots = self.store.load_lots()
         if saved_lots:
@@ -277,6 +287,7 @@ class APGNautilusStrategy(Strategy):
         self._publish_snapshot()
 
     def on_stop(self) -> None:
+        self._exchange_margin_stop.set()
         # Safe stop: mark stopping (allows post-stop fill recording, blocks new order submission),
         # cancel ONLY resting entry buy orders, and KEEP all TP & Runner sell orders!
         # Do NOT close SQLite here so fills arriving during timeout_post_stop are never lost.
@@ -301,6 +312,7 @@ class APGNautilusStrategy(Strategy):
         self._publish_snapshot()
 
     def on_dispose(self) -> None:
+        self._exchange_margin_stop.set()
         if not self._store_closed:
             try:
                 self.store.commit()
@@ -901,6 +913,7 @@ class APGNautilusStrategy(Strategy):
     # ------------------------------------------------------------------ fills & order events
     def on_order_accepted(self, event: OrderAccepted) -> None:
         coid = event.client_order_id.value
+        self._release_pending_submit(coid)
         meta = self._order_meta.get(coid)
         if meta:
             key = self._slot_key_from_meta(meta)
@@ -913,6 +926,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         coid = event.client_order_id.value
+        self._release_pending_submit(coid)
         trade_id = event.trade_id.value if getattr(event, "trade_id", None) is not None else None
         if trade_id is not None and not self._store_closed and self.store.has_fill_trade(coid, trade_id):
             self.log.warning(f"Duplicate OrderFilled ignored: coid={coid}, trade_id={trade_id}")
@@ -1085,6 +1099,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         coid = event.client_order_id.value
+        self._release_pending_submit(coid)
         ts = _ns_to_dt(event.ts_event)
         meta = self._order_meta.pop(coid, None) or {}
         key = self._slot_key_from_meta(meta)
@@ -1118,6 +1133,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         coid = event.client_order_id.value
+        self._release_pending_submit(coid)
         ts = _ns_to_dt(event.ts_event)
         self._order_meta.pop(coid, None)
         if not self._store_closed:
@@ -1133,6 +1149,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         coid = event.client_order_id.value
+        self._release_pending_submit(coid)
         ts = _ns_to_dt(event.ts_event)
         self._order_meta.pop(coid, None)
         if not self._store_closed:
@@ -1158,26 +1175,40 @@ class APGNautilusStrategy(Strategy):
         avg = cost / qty if qty > 0 else Decimal("0")
         return qty, avg
 
-    def _exchange_margin_from_rest(self) -> dict[str, Decimal] | None:
-        """Cross/Multi-Assets 模式下读取账户级 totalMarginBalance / availableBalance。
-
-        Multi-Assets Mode 下单币种（如 USDC）余额可能为负，不能再用 USDC free 当可用保证金；
-        REST 失败时返回上次缓存（没有缓存则回退到 Nautilus 的 quote 余额）。
-        """
+    def _refresh_exchange_margin_once(self) -> dict[str, Decimal] | None:
+        """同步拉取一次账户级保证金（只应在 on_start 或后台线程调用，不能在行情/订单回调里阻塞）。"""
         if self.apg_config.instrument.margin_mode != "cross":
             return None
-        now = time.monotonic()
-        if (
-            self._exchange_margin_cache is not None
-            and (now - self._exchange_margin_cache_ts) < self._exchange_margin_refresh_sec
-        ):
-            return self._exchange_margin_cache
         data = fetch_account_margin(env_name=self._env_name, timeout_sec=5.0)
         if data is not None:
-            self._exchange_margin_cache = data
-            self._exchange_margin_cache_ts = now
-            return data
-        return self._exchange_margin_cache
+            with self._exchange_margin_lock:
+                self._exchange_margin_cache = data
+                self._exchange_margin_cache_ts = time.monotonic()
+        return data
+
+    def _exchange_margin_loop(self) -> None:
+        while not self._exchange_margin_stop.wait(self._exchange_margin_refresh_sec):
+            try:
+                self._refresh_exchange_margin_once()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _start_exchange_margin_thread(self) -> None:
+        if self.apg_config.instrument.margin_mode != "cross":
+            return
+        if self._exchange_margin_thread is not None and self._exchange_margin_thread.is_alive():
+            return
+        self._exchange_margin_stop.clear()
+        thread = threading.Thread(target=self._exchange_margin_loop, name="apg-margin-refresh", daemon=True)
+        self._exchange_margin_thread = thread
+        thread.start()
+
+    def _exchange_margin_from_rest(self) -> dict[str, Decimal] | None:
+        """只读后台线程缓存的账户级保证金，不阻塞 Nautilus 事件循环。"""
+        if self.apg_config.instrument.margin_mode != "cross":
+            return None
+        with self._exchange_margin_lock:
+            return self._exchange_margin_cache
 
     def _exchange_account_balances(self) -> tuple[Decimal | None, Decimal | None]:
         """Read live total wallet & free margin (Multi-Assets cross uses account-level REST margin)."""
@@ -1254,6 +1285,22 @@ class APGNautilusStrategy(Strategy):
     def _step_cycle(self, now: datetime) -> None:
         if self._stopping or self._replaying_history:
             return
+        if self._cycle_running:
+            self._cycle_again = True
+            return
+        self._cycle_running = True
+        try:
+            while True:
+                self._cycle_again = False
+                self._step_cycle_inner(now)
+                if not self._cycle_again or self._stopping or self._replaying_history:
+                    break
+        finally:
+            self._cycle_running = False
+
+    def _step_cycle_inner(self, now: datetime) -> None:
+        if self._stopping or self._replaying_history:
+            return
         mark = self._last_price or self.core.last_close
         if mark is None or mark <= 0:
             self._publish_snapshot()
@@ -1312,6 +1359,9 @@ class APGNautilusStrategy(Strategy):
                 existing_entries.setdefault(int(lvl), []).append(o)
             else:
                 self.cancel_order(o)
+        for slot in list(self._pending_submit_slots.values()):
+            if slot.startswith("E:"):
+                pending_entry_lvls.add(int(slot[2:]))
 
         desired_lvls = {i.level for i in desired_entries if i.level is not None}
         for lvl, orders in existing_entries.items():
@@ -1385,6 +1435,10 @@ class APGNautilusStrategy(Strategy):
                 existing_exits.setdefault(tuple(lids), []).append(o)
             else:
                 unmapped_exits.append(o)
+        for slot in list(self._pending_submit_slots.values()):
+            if slot.startswith("X:"):
+                raw = slot[2:]
+                pending_exit_keys.add(tuple(raw.split(",")) if raw else ())
 
         # Adopt reconciled tagless SELL orders (e.g. after restart) by matching (price, leaves_qty)
         for o in unmapped_exits:
@@ -1473,16 +1527,21 @@ class APGNautilusStrategy(Strategy):
             self._submit_limit(intent, px, now)
             remaining_sellable -= intent.qty
 
+    def _release_pending_submit(self, coid: str) -> None:
+        self._pending_submit_slots.pop(coid, None)
+
     def _submit_limit(self, intent: OrderIntent, price: Decimal, now: datetime) -> None:
         if self._instrument is None:
             return
         side = OrderSide.BUY if intent.side is Side.BUY else OrderSide.SELL
         reduce_only = intent.kind is OrderKind.EXIT
+        lids = intent.lot_ids if intent.lot_ids else ((intent.lot_id,) if intent.lot_id else ())
         if intent.kind is OrderKind.ENTRY:
             tags = ["APG", "ENTRY", f"LVL:{intent.level}", f"SP:{intent.entry_spacing or self.core.delta or 0}"]
+            slot_key = f"E:{int(intent.level or 0)}"
         else:
-            lids = intent.lot_ids if intent.lot_ids else ((intent.lot_id,) if intent.lot_id else ())
             tags = ["APG", "EXIT", f"LOTS:{','.join(lids)}"]
+            slot_key = f"X:{','.join(lids)}"
 
         order = self.order_factory.limit(
             instrument_id=self.instrument_id,
@@ -1528,6 +1587,7 @@ class APGNautilusStrategy(Strategy):
             }
         )
         self.store.commit()
+        self._pending_submit_slots[order.client_order_id.value] = slot_key
         self.submit_order(order)
         self.publisher.append_action(
             "order_submit",
