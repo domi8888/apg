@@ -98,3 +98,58 @@ def fetch_user_trades(
             continue
     out.sort(key=lambda t: (t["time_ms"], int(t["trade_id"]) if t["trade_id"].isdigit() else 0))
     return out
+
+def fetch_account_margin(
+    *,
+    env_name: str,
+    timeout_sec: float = 10.0,
+    poster: Any = None,
+) -> dict[str, Decimal] | None:
+    """Query Binance USD-M Futures `GET /fapi/v3/account` for total margin / available margin.
+
+    Multi-Assets Mode 下单一资产（如 USDC）余额可能为负，但账户整体仍有 BTC/BNB 等抵押品；
+    top-level `availableBalance` / `totalMarginBalance` 才是账户级可用保证金与总保证金。
+    失败或无凭证时返回 None，由调用方回退到原有 Nautilus 余额。
+    """
+    is_testnet = env_name == "testnet"
+    api_key = os.getenv("BINANCE_TESTNET_API_KEY" if is_testnet else "BINANCE_API_KEY")
+    api_secret = os.getenv("BINANCE_TESTNET_API_SECRET" if is_testnet else "BINANCE_API_SECRET")
+    if not api_key or not api_secret:
+        return None
+    base_url = TESTNET_BASE_URL if is_testnet else LIVE_BASE_URL
+    opener = poster or urllib.request.urlopen
+    for path in ("/fapi/v3/account", "/fapi/v2/account"):
+        params: dict[str, Any] = {
+            "recvWindow": 10000,
+            "timestamp": int(time.time() * 1000),
+        }
+        query = urllib.parse.urlencode(params)
+        sig = hmac.new(api_secret.encode("utf-8"), query.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"{base_url}{path}?{query}&signature={sig}"
+        req = urllib.request.Request(
+            url,
+            headers={"X-MBX-APIKEY": api_key, "User-Agent": "apg-account/1.0"},
+            method="GET",
+        )
+        try:
+            with opener(req, timeout=timeout_sec) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(raw, dict):
+            continue
+        try:
+            total_raw = raw.get("totalMarginBalance", raw.get("totalWalletBalance"))
+            avail_raw = raw.get("availableBalance")
+            if avail_raw is None and total_raw is not None:
+                initial_raw = raw.get("totalInitialMargin", "0")
+                avail_raw = Decimal(str(total_raw)) - Decimal(str(initial_raw))
+            if avail_raw is None:
+                continue
+            total = Decimal(str(total_raw)) if total_raw is not None else Decimal(str(avail_raw))
+            avail = Decimal(str(avail_raw))
+            return {"available_balance": avail, "total_margin_balance": total}
+        except (ValueError, TypeError):
+            continue
+    return None
+

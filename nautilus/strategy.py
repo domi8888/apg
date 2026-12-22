@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -43,7 +44,7 @@ from apg.core.strategy import OrderIntent, StrategyCore
 from apg.core.types import Bar as APGBar
 from apg.core.types import Fill, OrderKind, Side, quantize_down, quantize_up, to_decimal
 from apg.store.sqlite import SQLiteStore
-from nautilus.binance_rest import fetch_user_trades
+from nautilus.binance_rest import fetch_account_margin, fetch_user_trades
 from nautilus.state import StatePublisher, utc_now_iso
 
 
@@ -127,6 +128,9 @@ class APGNautilusStrategy(Strategy):
         self._reject_backoff: dict[str, tuple[int, datetime]] = {}
         self._last_saved_anchor: Decimal | None = None
         self._last_control_err_ts: datetime | None = None
+        self._exchange_margin_cache: dict[str, Decimal] | None = None
+        self._exchange_margin_cache_ts: float = 0.0
+        self._exchange_margin_refresh_sec: float = 10.0
         self._quote_currency = Currency.from_str(self.apg_config.instrument.quote_currency)
 
     # ------------------------------------------------------------------ lifecycle
@@ -1154,8 +1158,32 @@ class APGNautilusStrategy(Strategy):
         avg = cost / qty if qty > 0 else Decimal("0")
         return qty, avg
 
+    def _exchange_margin_from_rest(self) -> dict[str, Decimal] | None:
+        """Cross/Multi-Assets 模式下读取账户级 totalMarginBalance / availableBalance。
+
+        Multi-Assets Mode 下单币种（如 USDC）余额可能为负，不能再用 USDC free 当可用保证金；
+        REST 失败时返回上次缓存（没有缓存则回退到 Nautilus 的 quote 余额）。
+        """
+        if self.apg_config.instrument.margin_mode != "cross":
+            return None
+        now = time.monotonic()
+        if (
+            self._exchange_margin_cache is not None
+            and (now - self._exchange_margin_cache_ts) < self._exchange_margin_refresh_sec
+        ):
+            return self._exchange_margin_cache
+        data = fetch_account_margin(env_name=self._env_name, timeout_sec=5.0)
+        if data is not None:
+            self._exchange_margin_cache = data
+            self._exchange_margin_cache_ts = now
+            return data
+        return self._exchange_margin_cache
+
     def _exchange_account_balances(self) -> tuple[Decimal | None, Decimal | None]:
-        """Read live total wallet & free margin from Nautilus MarginAccount (synced via ACCOUNT_UPDATE)."""
+        """Read live total wallet & free margin (Multi-Assets cross uses account-level REST margin)."""
+        margin = self._exchange_margin_from_rest()
+        if margin is not None:
+            return margin["total_margin_balance"], margin["available_balance"]
         acct_fn = getattr(self.cache, "account_for_venue", None)
         if not callable(acct_fn):
             return None, None
