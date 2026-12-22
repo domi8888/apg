@@ -341,8 +341,19 @@ class APGNautilusStrategy(Strategy):
             return
 
         closed_orders = list(self.cache.orders_closed(instrument_id=self.instrument_id))
+        last_recorded_ts = self.store.latest_fill_ts()
+
+        def _is_apg_order(o: Any) -> bool:
+            cid = o.client_order_id.value
+            if cid in self._order_meta:
+                return True
+            tags = getattr(o, "tags", None)
+            return bool(tags and "APG" in tags)
+
         reconciled = 0
-        for order in sorted(closed_orders, key=lambda o: getattr(o, "ts_last", 0)):
+        # Prefer APG's own closed orders over unrelated external orders (e.g. other bots / manual),
+        # preserving chronological order within each group.
+        for order in sorted(closed_orders, key=lambda o: (0 if _is_apg_order(o) else 1, getattr(o, "ts_last", 0))):
             filled_qty = Decimal(str(order.filled_qty))
             if filled_qty <= 0:
                 continue
@@ -367,6 +378,8 @@ class APGNautilusStrategy(Strategy):
             meta = self._order_meta.get(coid) or _parse_tags(list(order.tags) if order.tags else None)
 
             if order.side == OrderSide.BUY and ex_qty > lot_qty:
+                if last_recorded_ts is not None and ts < last_recorded_ts and not _is_apg_order(order):
+                    continue
                 take = min(delta_qty, ex_qty - lot_qty)
                 fill = Fill(
                     ts=ts,
@@ -425,6 +438,8 @@ class APGNautilusStrategy(Strategy):
                         break
                     lot_obj = self.core.ledger.lots.get(lid)
                     if lot_obj is None or lot_obj.remaining_qty <= 0:
+                        continue
+                    if lot_obj.entry_time is not None and ts < lot_obj.entry_time:
                         continue
                     take = min(lot_obj.remaining_qty, rem)
                     alloc_fee = fee * take / delta_qty if delta_qty > 0 else Decimal("0")
@@ -592,6 +607,8 @@ class APGNautilusStrategy(Strategy):
                         break
                     lot_obj = self.core.ledger.lots.get(lid)
                     if lot_obj is None or lot_obj.remaining_qty <= 0:
+                        continue
+                    if lot_obj.entry_time is not None and ts < lot_obj.entry_time:
                         continue
                     take = min(lot_obj.remaining_qty, rem)
                     alloc_fee = fee * take / eff_qty if eff_qty > 0 else Decimal("0")

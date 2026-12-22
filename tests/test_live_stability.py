@@ -1037,3 +1037,77 @@ def test_entry_order_respects_qty_change_tolerance_steps(tmp_path: Path):
     finally:
         type(strat).cache = orig_cache
         strat.on_dispose()
+
+
+def test_offline_reconcile_skips_pre_entry_external_orders_and_prefers_apg_orders(tmp_path: Path):
+    """Startup offline reconciliation must never match pre-entry historical/other-bot SELLs to newer lots."""
+    from nautilus_trader.model.enums import OrderSide
+
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    t_entry = datetime(2026, 12, 22, 17, 0, 0, tzinfo=timezone.utc)
+    t_old = datetime(2026, 12, 19, 13, 0, 0, tzinfo=timezone.utc)  # 3 days BEFORE lot opened
+    t_exit = datetime(2026, 12, 22, 18, 30, 0, tzinfo=timezone.utc)
+
+    orig_cache = type(strat).cache
+    try:
+        lot = strat.core.on_fill(
+            Fill(
+                ts=t_entry,
+                client_order_id="O-BUY-NEW",
+                side=Side.BUY,
+                price=Decimal("45160.0"),
+                qty=Decimal("0.004"),
+                fee=Decimal("0"),
+                kind=OrderKind.ENTRY,
+                level=1,
+                entry_spacing=Decimal("70"),
+                order_id="O-BUY-NEW",
+            )
+        )
+        assert lot is not None
+        strat.store.upsert_lot(lot)
+        strat.store.commit()
+
+        # Pre-entry external SELL (3 days older, wrong price 47300) + real APG SELL (after entry, 45200)
+        old_external_sell = SimpleNamespace(
+            client_order_id=SimpleNamespace(value="ext_bot_old_1"),
+            venue_order_id=SimpleNamespace(value="70001"),
+            side=OrderSide.SELL,
+            price=Decimal("47300.0"),
+            avg_px=Decimal("47300.0"),
+            filled_qty=Decimal("0.004"),
+            ts_last=int(t_old.timestamp() * 1_000_000_000),
+            tags=None,
+        )
+        real_apg_sell = SimpleNamespace(
+            client_order_id=SimpleNamespace(value="O-APG-EXIT-1"),
+            venue_order_id=SimpleNamespace(value="80002"),
+            side=OrderSide.SELL,
+            price=Decimal("45200.0"),
+            avg_px=Decimal("45200.0"),
+            filled_qty=Decimal("0.004"),
+            ts_last=int(t_exit.timestamp() * 1_000_000_000),
+            tags=["APG", "EXIT", f"LOTS:{lot.lot_id}"],
+        )
+
+        class _CacheWithOldAndNew:
+            def orders_open(self, **_kw):
+                return []
+
+            def orders_closed(self, **_kw):
+                return [old_external_sell, real_apg_sell]
+
+            def positions_open(self, **_kw):
+                return []
+
+        type(strat).cache = property(lambda _self: _CacheWithOldAndNew())
+        strat._reconcile_offline_fills()
+
+        assert strat.core.ledger.open_lots() == []
+        # Must match real_apg_sell @ 45200 (+0.16 USDC), NOT old_external_sell @ 47300 (+8.56 USDC)!
+        assert strat.store.has_fill_for_client_order("O-APG-EXIT-1")
+        assert not strat.store.has_fill_for_client_order("ext_bot_old_1")
+        assert strat.core.ledger.realized_pnl == Decimal("0.1600")
+    finally:
+        type(strat).cache = orig_cache
+        strat.on_dispose()
