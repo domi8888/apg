@@ -183,29 +183,41 @@ class APGNautilusStrategy(Strategy):
                 f"(open={len(self.core.ledger.open_lots())}, qty={self.core.ledger.open_lots_qty})"
             )
 
-        # Restore locked anchor from SQLite KV first (fallback to snapshot JSON for migration)
-        saved_anchor_str = self.store.get_kv("anchor_price")
-        if saved_anchor_str and self.core.ledger.open_lots():
-            try:
-                self.core.anchor_price = to_decimal(saved_anchor_str)
-                self._last_saved_anchor = self.core.anchor_price
-                self.log.info(f"Restored locked anchor_price={self.core.anchor_price} from SQLite")
-            except Exception:
-                pass
-        elif self.publisher.snapshot_path.exists() and self.core.ledger.open_lots():
-            try:
-                import json
-
-                raw = json.loads(self.publisher.snapshot_path.read_text(encoding="utf-8"))
-                prev_anchor = (raw.get("grid") or {}).get("anchor")
-                if prev_anchor is not None:
-                    self.core.anchor_price = to_decimal(prev_anchor)
+        # Fixed anchor from config takes precedence over any persisted anchor
+        fixed_anchor: Decimal | None = None
+        grid_cfg = self.apg_config.grid
+        if grid_cfg.anchor_policy == "fixed" and grid_cfg.fixed_anchor_price is not None:
+            fixed_anchor = to_decimal(grid_cfg.fixed_anchor_price).quantize(Decimal("0.1"))
+        if fixed_anchor is not None:
+            self.core.anchor_price = fixed_anchor
+            self._last_saved_anchor = fixed_anchor
+            self.store.set_kv("anchor_price", str(fixed_anchor))
+            self.store.commit()
+            self.log.info(f"Using fixed anchor_price={fixed_anchor} from config")
+        else:
+            # Restore locked anchor from SQLite KV first (fallback to snapshot JSON for migration)
+            saved_anchor_str = self.store.get_kv("anchor_price")
+            if saved_anchor_str and self.core.ledger.open_lots():
+                try:
+                    self.core.anchor_price = to_decimal(saved_anchor_str)
                     self._last_saved_anchor = self.core.anchor_price
-                    self.store.set_kv("anchor_price", str(self.core.anchor_price))
-                    self.store.commit()
-                    self.log.info(f"Migrated locked anchor_price={self.core.anchor_price} from snapshot to SQLite")
-            except Exception:
-                pass
+                    self.log.info(f"Restored locked anchor_price={self.core.anchor_price} from SQLite")
+                except Exception:
+                    pass
+            elif self.publisher.snapshot_path.exists() and self.core.ledger.open_lots():
+                try:
+                    import json
+
+                    raw = json.loads(self.publisher.snapshot_path.read_text(encoding="utf-8"))
+                    prev_anchor = (raw.get("grid") or {}).get("anchor")
+                    if prev_anchor is not None:
+                        self.core.anchor_price = to_decimal(prev_anchor)
+                        self._last_saved_anchor = self.core.anchor_price
+                        self.store.set_kv("anchor_price", str(self.core.anchor_price))
+                        self.store.commit()
+                        self.log.info(f"Migrated locked anchor_price={self.core.anchor_price} from snapshot to SQLite")
+                except Exception:
+                    pass
         if self.core.anchor_price is None and self.core.ledger.open_lots():
             # Safety net: never let historical 10d-ago bar lock anchor when open lots exist
             ref_entry = max(l.entry_price for l in self.core.ledger.open_lots())

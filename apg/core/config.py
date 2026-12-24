@@ -115,6 +115,8 @@ class GridConfig(BaseModel):
     grid_bottom_drawdown: float | None = None
     max_single_order_notional_frac: float = 0.25
     anchor_policy: Literal["fill_anchor", "rolling", "down_only", "cycle", "fixed", "elastic", "ema_elastic"] = "fill_anchor"
+    # 仅 anchor_policy="fixed" 时生效：指定固定锚点价格（Decimal 字符串）；设置后忽略参考价与偏移，重启也强制使用该值
+    fixed_anchor_price: Decimal | None = None
     # ema_elastic 慢均线周期（按指标 K 线根数计，5m 下 576 根 = 48 小时）
     anchor_ema_bars: int = 576
     # True 时部署定锚取 min(ref_price, slow_ema)，避免在急涨尖峰处定锚
@@ -324,6 +326,8 @@ class APGConfig(BaseModel):
             raise ValueError("profit.g_min + cost_buffer is unreasonably large")
         if self.grid.k_atr <= 0:
             raise ValueError("grid.k_atr must be > 0")
+        if self.grid.fixed_anchor_price is not None and self.grid.fixed_anchor_price <= 0:
+            raise ValueError("grid.fixed_anchor_price must be > 0")
         if not (0 < self.fill_rate.c_min <= 1.0 <= self.fill_rate.c_max):
             raise ValueError("fill_rate requires c_min <= 1 <= c_max")
         if self.risk.warning_inventory_utilization > self.risk.high_risk_inventory_utilization:

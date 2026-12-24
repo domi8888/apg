@@ -270,6 +270,29 @@ def test_fixed_anchor_never_moves():
     assert s.anchor_price == Decimal("50000.0")
 
 
+def test_fixed_anchor_price_overrides_market_and_restored_anchor():
+    cfg = APGConfig()
+    cfg.grid.anchor_policy = "fixed"
+    cfg.grid.fixed_anchor_price = Decimal("48500")
+    s = StrategyCore(cfg)
+    s._update_anchor(Decimal("50000"), Decimal("100"), T0)
+    assert s.anchor_price == Decimal("48500.0")
+    s._update_anchor(Decimal("55000"), Decimal("100"), T0 + timedelta(minutes=5))
+    assert s.anchor_price == Decimal("48500.0")
+    # 重启后从 SQLite 恢复的旧锚点也必须被配置固定值覆盖
+    s.anchor_price = Decimal("44000.0")
+    s._update_anchor(Decimal("43900"), Decimal("100"), T0 + timedelta(minutes=10))
+    assert s.anchor_price == Decimal("48500.0")
+
+
+def test_fixed_anchor_price_requires_positive():
+    cfg = APGConfig()
+    cfg.grid.anchor_policy = "fixed"
+    cfg.grid.fixed_anchor_price = Decimal("0")
+    with pytest.raises(ValueError):
+        APGConfig.model_validate(cfg.model_dump())
+
+
 def test_cycle_anchor_follows_only_when_flat():
     cfg = APGConfig()
     cfg.grid.anchor_policy = "cycle"

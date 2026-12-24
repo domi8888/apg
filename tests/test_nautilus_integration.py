@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -128,6 +129,67 @@ def test_nautilus_backtest_engine_smoke(tmp_path: Path):
     assert "fill_sell" in action_types
     assert "lot_closed" in action_types
     assert "bot_stopped" in action_types
+
+
+def test_fixed_anchor_price_is_used_by_runtime(tmp_path: Path):
+    src_cfg = Path(__file__).resolve().parent / "fixtures" / "test_config.json"
+    raw = json.loads(src_cfg.read_text(encoding="utf-8"))
+    raw["grid"]["anchor_policy"] = "fixed"
+    raw["grid"]["fixed_anchor_price"] = "48500"
+    cfg_path = tmp_path / "fixed_anchor_config.json"
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    engine = BacktestEngine(config=BacktestEngineConfig(trader_id="APG-FIXED-ANCHOR-TEST"))
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDC,
+        starting_balances=[Money(6000, USDC)],
+        default_leverage=Decimal("1"),
+    )
+    inst = _btcusdc_perp()
+    engine.add_instrument(inst)
+    bar_1m_type = BarType(
+        inst.id, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL
+    )
+    bar_5m_type = BarType(
+        inst.id, BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL
+    )
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    bars_1m = []
+    bars_5m = []
+    for i in range(250):
+        ts_ns = int((t0 + timedelta(minutes=i + 1)).timestamp() * 1_000_000_000)
+        px = 45000.0 + (40.0 if i % 4 < 2 else -40.0)
+        o = Price.from_str(f"{px:.1f}")
+        h = Price.from_str(f"{px + 60.0:.1f}")
+        l = Price.from_str(f"{px - 60.0:.1f}")
+        v = Quantity.from_str("10.000")
+        bars_1m.append(Bar(bar_1m_type, o, h, l, o, v, ts_ns, ts_ns))
+        if (i + 1) % 5 == 0:
+            bars_5m.append(Bar(bar_5m_type, o, h, l, o, v, ts_ns, ts_ns))
+    engine.add_data(bars_1m)
+    engine.add_data(bars_5m)
+
+    data_dir = tmp_path / "rt"
+    strat = APGNautilusStrategy(
+        config=APGNautilusConfig(
+            config_path=str(cfg_path),
+            data_dir=str(data_dir),
+            env_name="testnet",
+            warmup_days=1,
+            heartbeat_secs=60,
+        )
+    )
+    engine.add_strategy(strat)
+    engine.run()
+    engine.dispose()
+
+    reader = StateReader(data_dir)
+    snap = reader.read_snapshot()
+    assert snap is not None
+    assert snap["grid"]["anchor"] == "48500.0"
 
 
 def test_trading_node_testnet_assembly(tmp_path: Path, monkeypatch):

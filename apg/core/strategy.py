@@ -430,6 +430,16 @@ class StrategyCore:
                     self._activate_lot(lot, ts_close, reason="regime_exit")
 
     def _update_anchor(self, ref_price: Decimal, delta: Decimal, ts_close: datetime) -> None:
+        if self.config.grid.anchor_policy == "fixed" and self.config.grid.fixed_anchor_price is not None:
+            fixed = to_decimal(self.config.grid.fixed_anchor_price).quantize(Decimal("0.1"))
+            if self.anchor_price != fixed:
+                old = self.anchor_price
+                self.anchor_price = fixed
+                payload = {"anchor": str(fixed)}
+                if old is not None:
+                    payload["from"] = str(old)
+                self._event(ts_close, "anchor_init", payload)
+            return
         if self.anchor_price is None:
             base_px = ref_price
             if self.config.grid.anchor_init_use_min_ema and self.anchor_ema.value is not None:
