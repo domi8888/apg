@@ -1111,3 +1111,114 @@ def test_offline_reconcile_skips_pre_entry_external_orders_and_prefers_apg_order
     finally:
         type(strat).cache = orig_cache
         strat.on_dispose()
+
+
+def test_account_snapshot_periodic_write_health_metrics_and_log(tmp_path: Path):
+    """Verify periodic account_snapshots persistence, 1h rolling counters, and [health] INFO log."""
+    from apg.core.risk import AccountState
+    from nautilus.strategy import APGNautilusConfig, APGNautilusStrategy
+
+    cfg = APGConfig()
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(cfg.model_dump_json(), encoding="utf-8")
+    data_dir = tmp_path / "runtime"
+    strat = APGNautilusStrategy(
+        config=APGNautilusConfig(
+            config_path=str(cfg_path),
+            data_dir=str(data_dir),
+            env_name="testnet",
+            snapshot_db_interval_secs=600,
+            health_log_interval_secs=1800,
+            error_budget_max=10,
+            dry_run=True,
+        )
+    )
+    info_logs: list[str] = []
+    orig_cache = APGNautilusStrategy.cache
+    orig_log = APGNautilusStrategy.log
+    try:
+        class _DummyLog:
+            def info(self, msg):
+                info_logs.append(str(msg))
+
+            def warning(self, _msg):
+                pass
+
+            def error(self, _msg):
+                pass
+
+        class _DummyCache:
+            def orders_open(self, **_kw):
+                return []
+
+        type(strat).cache = property(lambda _self: _DummyCache())
+        type(strat).log = property(lambda _self: _DummyLog())
+
+        t0 = datetime(2026, 12, 25, 0, 0, 0, tzinfo=timezone.utc)
+        acc = AccountState(
+            equity=Decimal("3000"),
+            available_margin=Decimal("3000"),
+            position_qty=Decimal("0"),
+            avg_entry_price=Decimal("0"),
+            mark_price=Decimal("50000"),
+            liquidation_price=None,
+            open_buy_qty=Decimal("0"),
+            open_buy_notional=Decimal("0"),
+            initial_equity=Decimal("3000"),
+        )
+        # First call writes snapshot and [health] log
+        strat._maybe_record_account_snapshot(t0, acc)
+        strat._maybe_log_health(t0, acc)
+        # Calling again within interval does NOT duplicate
+        strat._maybe_record_account_snapshot(t0 + timedelta(seconds=300), acc)
+        strat._maybe_log_health(t0 + timedelta(seconds=900), acc)
+        rows = strat.store.conn.execute("SELECT COUNT(*) AS c FROM account_snapshots").fetchone()["c"]
+        assert rows == 1
+        assert len(info_logs) == 1 and "[health]" in info_logs[0]
+
+        # After interval elapses, writes a second snapshot & log
+        strat._maybe_record_account_snapshot(t0 + timedelta(seconds=601), acc)
+        strat._maybe_log_health(t0 + timedelta(seconds=1801), acc)
+        rows2 = strat.store.conn.execute("SELECT COUNT(*) AS c FROM account_snapshots").fetchone()["c"]
+        assert rows2 == 2
+        assert len(info_logs) == 2
+
+        # Rolling counters: post-only reject goes to post_only_rejects_last_hour (NOT errors_last_hour);
+        # real error & rate limit go to errors_last_hour & rate_limits.
+        ns_now = int(t0.timestamp() * 1_000_000_000)
+        strat.on_order_rejected(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value="PO-1"),
+                ts_event=ns_now,
+                reason="Post only rejected",
+                due_post_only=True,
+            )
+        )
+        strat.on_order_rejected(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value="RL-1"),
+                ts_event=ns_now,
+                reason="HTTP 429 rate limit -1003",
+                due_post_only=False,
+            )
+        )
+        strat.on_order_denied(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value="DN-1"),
+                ts_event=ns_now,
+                reason="Insufficient margin",
+            )
+        )
+        strat._publish_snapshot(account=acc)
+        snap = StateReader(data_dir).read_snapshot()
+        assert snap is not None and isinstance(snap.get("health"), dict)
+        h = snap["health"]
+        assert h["pid"] > 0 and h["started_at"]
+        assert h["post_only_rejects_last_hour"] == 1
+        assert h["errors_last_hour"] == 2
+        assert h["rate_limits"] == 1
+        assert h["error_budget_max"] == 10
+    finally:
+        type(strat).cache = orig_cache
+        type(strat).log = orig_log
+        strat.on_dispose()

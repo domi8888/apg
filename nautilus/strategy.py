@@ -10,7 +10,9 @@ Thin translation layer only:
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -87,6 +89,9 @@ class APGNautilusConfig(StrategyConfig, frozen=True):
     env_name: str = "testnet"
     warmup_days: int = 10
     heartbeat_secs: int = 2
+    snapshot_db_interval_secs: int = 600
+    health_log_interval_secs: int = 1800
+    error_budget_max: int = 10
     dry_run: bool = False
 
 
@@ -152,6 +157,17 @@ class APGNautilusStrategy(Strategy):
         self._pending_submit_qty: dict[str, Decimal] = {}
         self._pending_submit_ttl_sec: float = 30.0
         self._quote_currency = Currency.from_str(self.apg_config.instrument.quote_currency)
+        self._pid: int = os.getpid()
+        self._started_at_iso: str = utc_now_iso()
+        self._snapshot_db_interval_secs: int = max(0, int(config.snapshot_db_interval_secs))
+        self._health_log_interval_secs: int = max(0, int(config.health_log_interval_secs))
+        self._error_budget_max: int = max(1, int(config.error_budget_max))
+        self._last_account_snapshot_ts: datetime | None = None
+        self._last_health_log_ts: datetime | None = None
+        self._error_ts: collections.deque[float] = collections.deque()
+        self._rate_limit_ts: collections.deque[float] = collections.deque()
+        self._ws_reconnect_ts: collections.deque[float] = collections.deque()
+        self._post_only_reject_ts: collections.deque[float] = collections.deque()
 
     # ------------------------------------------------------------------ lifecycle
     def on_start(self) -> None:
@@ -909,9 +925,42 @@ class APGNautilusStrategy(Strategy):
             self.store.set_kv("anchor_price", str(self.core.anchor_price))
             self._last_saved_anchor = self.core.anchor_price
 
+    @staticmethod
+    def _is_rate_limit_reason(reason: str) -> bool:
+        low = reason.lower()
+        return ("-1003" in low) or ("429" in low) or ("rate limit" in low) or ("too many requests" in low)
+
+    def _record_rolling(self, dq: collections.deque[float], now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else now_mono
+        dq.append(ts)
+        self._prune_rolling(dq, ts)
+
+    @staticmethod
+    def _prune_rolling(dq: collections.deque[float], now_mono: float, window_secs: float = 3600.0) -> int:
+        cutoff = now_mono - window_secs
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        return len(dq)
+
+    def _health_metrics(self, now_mono: float | None = None) -> dict[str, Any]:
+        ts = time.monotonic() if now_mono is None else now_mono
+        with self._exchange_margin_lock:
+            margin_fails = self._exchange_margin_fail_count
+        return {
+            "pid": self._pid,
+            "started_at": self._started_at_iso,
+            "errors_last_hour": self._prune_rolling(self._error_ts, ts),
+            "error_budget_max": self._error_budget_max,
+            "rate_limits": self._prune_rolling(self._rate_limit_ts, ts),
+            "ws_reconnects": self._prune_rolling(self._ws_reconnect_ts, ts),
+            "post_only_rejects_last_hour": self._prune_rolling(self._post_only_reject_ts, ts),
+            "margin_refresh_failures": margin_fails,
+        }
+
     def _refresh_control(self, *, initial: bool = False) -> None:
         ctrl = self.publisher.read_control_strict()
         if ctrl is None:
+            self._record_rolling(self._error_ts)
             now = datetime.now(timezone.utc)
             if self._last_control_err_ts is None or (now - self._last_control_err_ts) >= timedelta(seconds=60):
                 self._last_control_err_ts = now
@@ -1153,6 +1202,7 @@ class APGNautilusStrategy(Strategy):
                 except Exception:
                     pass
             if rem > 0:
+                self._record_rolling(self._error_ts)
                 payload = {
                     "client_order_id": coid,
                     "unallocated_qty": str(rem),
@@ -1190,6 +1240,10 @@ class APGNautilusStrategy(Strategy):
     def on_order_denied(self, event: OrderDenied) -> None:
         coid = event.client_order_id.value
         self._release_pending_submit(coid)
+        reason_str = str(event.reason)
+        self._record_rolling(self._error_ts)
+        if self._is_rate_limit_reason(reason_str):
+            self._record_rolling(self._rate_limit_ts)
         ts = _ns_to_dt(event.ts_event)
         meta = self._order_meta.pop(coid, None) or {}
         key = self._slot_key_from_meta(meta)
@@ -1224,6 +1278,14 @@ class APGNautilusStrategy(Strategy):
     def on_order_rejected(self, event: OrderRejected) -> None:
         coid = event.client_order_id.value
         self._release_pending_submit(coid)
+        reason_str = str(event.reason)
+        due_po = bool(getattr(event, "due_post_only", False))
+        if due_po:
+            self._record_rolling(self._post_only_reject_ts)
+        else:
+            self._record_rolling(self._error_ts)
+        if self._is_rate_limit_reason(reason_str):
+            self._record_rolling(self._rate_limit_ts)
         ts = _ns_to_dt(event.ts_event)
         meta = self._order_meta.pop(coid, None) or {}
         key = self._slot_key_from_meta(meta)
@@ -1319,6 +1381,7 @@ class APGNautilusStrategy(Strategy):
 
         should_warn = False
         fail_cnt = 0
+        self._record_rolling(self._error_ts)
         with self._exchange_margin_lock:
             self._exchange_margin_fail_count += 1
             fail_cnt = self._exchange_margin_fail_count
@@ -1505,7 +1568,61 @@ class APGNautilusStrategy(Strategy):
 
         self._persist_anchor_if_changed()
         self._drain_core_events()
+        self._maybe_record_account_snapshot(now, account)
+        self._maybe_log_health(now, account)
         self._publish_snapshot(account=account)
+
+    def _maybe_record_account_snapshot(self, now: datetime, account: AccountState) -> None:
+        if self._snapshot_db_interval_secs <= 0 or self._store_closed or self._replaying_history:
+            return
+        if (
+            self._last_account_snapshot_ts is not None
+            and (now - self._last_account_snapshot_ts).total_seconds() < self._snapshot_db_interval_secs
+        ):
+            return
+        unreal = self.core.ledger.unrealized_pnl(account.mark_price) if account.mark_price > 0 else Decimal("0")
+        self.store.insert_account_snapshot(
+            ts=now,
+            equity=account.equity,
+            available_margin=account.available_margin,
+            position_qty=account.position_qty,
+            avg_entry_price=account.avg_entry_price,
+            mark_price=account.mark_price,
+            liquidation_price=account.liquidation_price,
+            open_buy_qty=account.open_buy_qty,
+            open_buy_notional=account.open_buy_notional,
+            unrealized_pnl=unreal,
+            realized_pnl=self.core.ledger.realized_pnl,
+            risk_state=self.core.risk_state.value,
+        )
+        self.store.commit()
+        self._last_account_snapshot_ts = now
+
+    def _maybe_log_health(self, now: datetime, account: AccountState) -> None:
+        if self._health_log_interval_secs <= 0 or self._replaying_history:
+            return
+        if (
+            self._last_health_log_ts is not None
+            and (now - self._last_health_log_ts).total_seconds() < self._health_log_interval_secs
+        ):
+            return
+        hm = self._health_metrics()
+        open_orders_cnt = 0
+        if self.cache is not None:
+            try:
+                open_orders_cnt = len(self.cache.orders_open(instrument_id=self.instrument_id))
+            except Exception:
+                open_orders_cnt = 0
+        try:
+            self.log.info(
+                f"[health] status={self._status} risk={self.core.risk_state.value} "
+                f"eq={account.equity:.2f} pos={account.position_qty} open_orders={open_orders_cnt} "
+                f"errors_1h={hm['errors_last_hour']}/{hm['error_budget_max']} "
+                f"po_rej_1h={hm['post_only_rejects_last_hour']} rate_limits={hm['rate_limits']}"
+            )
+        except Exception:
+            pass
+        self._last_health_log_ts = now
 
     def _sync_orders(self, intents: list[OrderIntent], now: datetime) -> None:
         if self._instrument is None or self._stopping:
@@ -1991,5 +2108,6 @@ class APGNautilusStrategy(Strategy):
                 "runner_budget_pct": float(runner_notional / budget) if budget > 0 else 0.0,
             },
             "open_orders": open_orders_view,
+            "health": self._health_metrics(),
         }
         self.publisher.write_snapshot(snap)
