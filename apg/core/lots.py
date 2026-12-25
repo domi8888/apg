@@ -72,6 +72,7 @@ class LotLedger:
         self._open_ids: dict[str, None] = {}
         self._open_qty: Decimal = Decimal("0")
         self._realized: Decimal = Decimal("0")
+        self._version: int = 0
 
     # ------------------------------------------------------------------ entries
     def add_entry_fill(self, fill: Fill, target_rate: Decimal, is_runner: bool = False) -> Lot:
@@ -96,6 +97,7 @@ class LotLedger:
             if lot.tp_state is TPState.ACTIVE and lot.sell_price is not None:
                 lot.sell_price = max(lot.sell_price, lot.target_price)
             self.fills.append(fill)
+            self._version += 1
             return lot
 
         self._lot_seq += 1
@@ -123,6 +125,7 @@ class LotLedger:
         self._open_ids[lot_id] = None
         self._open_qty += fill.qty
         self.fills.append(fill)
+        self._version += 1
         return lot
 
     # ------------------------------------------------------------------ exits
@@ -177,6 +180,7 @@ class LotLedger:
             lot.recompute_target(self.tick_size)
             if lot.tp_state is TPState.ACTIVE:
                 lot.sell_price = max(lot.sell_price or Decimal("0"), lot.target_price)
+        self._version += 1
         return lot
 
     # ------------------------------------------------------------------ views
@@ -232,3 +236,4 @@ class LotLedger:
             self._lot_seq = lot_seq
         elif rows:
             self._lot_seq = max(int(lid[1:]) for lid in self.lots)
+        self._version += 1

@@ -158,7 +158,9 @@ class BarAggregator:
 
     def __init__(self, minutes: int) -> None:
         self.minutes = minutes
+        self._span = timedelta(minutes=minutes)
         self._bucket: datetime | None = None
+        self._next_bucket: datetime | None = None
         self._o = self._h = self._l = self._c = 0.0
         self._v = 0.0
         self._last_close_ts: datetime | None = None
@@ -179,6 +181,15 @@ class BarAggregator:
         """Feed a 1m bar; return (completed_bar, completed_bar_close_ts) or (None, None)."""
         if self.minutes <= 1:
             return bar, bar.ts + timedelta(minutes=1)
+        if self._bucket is not None and self._next_bucket is not None and self._bucket <= bar.ts < self._next_bucket:
+            if bar.high > self._h:
+                self._h = bar.high
+            if bar.low < self._l:
+                self._l = bar.low
+            self._c = bar.close
+            self._v += bar.volume
+            self._last_close_ts = bar.ts + timedelta(minutes=1)
+            return None, None
         epoch_min = int(bar.ts.timestamp() // 60)
         bucket_min = (epoch_min // self.minutes) * self.minutes
         bucket = datetime.fromtimestamp(bucket_min * 60, tz=timezone.utc)
@@ -189,11 +200,14 @@ class BarAggregator:
             completed_close = self._last_close_ts
         if self._bucket is None or bucket != self._bucket:
             self._bucket = bucket
+            self._next_bucket = bucket + self._span
             self._o, self._h, self._l, self._c = bar.open, bar.high, bar.low, bar.close
             self._v = bar.volume
         else:
-            self._h = max(self._h, bar.high)
-            self._l = min(self._l, bar.low)
+            if bar.high > self._h:
+                self._h = bar.high
+            if bar.low < self._l:
+                self._l = bar.low
             self._c = bar.close
             self._v += bar.volume
         self._last_close_ts = bar.ts + timedelta(minutes=1)
@@ -206,6 +220,8 @@ class BarAggregator:
 class _OrderBook:
     def __init__(self, latency_sec: float) -> None:
         self.orders: dict[str, SimOrder] = {}
+        self._entries: dict[str, SimOrder] = {}
+        self._exits: dict[str, SimOrder] = {}
         self.latency = timedelta(seconds=latency_sec)
         self.seq = 0
         self.last_entry_mod_ts: dict[int, datetime] = {}
@@ -231,22 +247,37 @@ class _OrderBook:
             active_ts=now + self.latency,
         )
         self.orders[order.client_order_id] = order
+        if intent.kind is OrderKind.ENTRY:
+            self._entries[order.client_order_id] = order
+        else:
+            self._exits[order.client_order_id] = order
         return order
 
     def cancel(self, order_id: str) -> None:
-        self.orders.pop(order_id, None)
+        order = self.orders.pop(order_id, None)
+        if order is not None:
+            if order.kind is OrderKind.ENTRY:
+                self._entries.pop(order_id, None)
+            else:
+                self._exits.pop(order_id, None)
 
     def entry_orders(self) -> list[SimOrder]:
-        return [o for o in self.orders.values() if o.kind is OrderKind.ENTRY]
+        return list(self._entries.values())
 
     def exit_orders(self) -> list[SimOrder]:
-        return [o for o in self.orders.values() if o.kind is OrderKind.EXIT]
+        return list(self._exits.values())
 
     def open_buy_qty(self) -> Decimal:
-        return sum((o.remaining for o in self.entry_orders()), Decimal("0"))
+        total = Decimal("0")
+        for o in self._entries.values():
+            total += o.remaining
+        return total
 
     def open_buy_notional(self) -> Decimal:
-        return sum((o.remaining * o.price for o in self.entry_orders()), Decimal("0"))
+        total = Decimal("0")
+        for o in self._entries.values():
+            total += o.remaining * o.price
+        return total
 
 
 def _fill_slice(order: SimOrder, step: Decimal, fraction: float) -> Decimal:
@@ -345,6 +376,13 @@ def run_backtest(
     max_exp_f = 0.0
     end_exp_f = 0.0
     t_bars = 0
+    sync_reprice_frac = to_decimal(config.execution.reprice_threshold_delta_frac)
+    sync_tol_steps = to_decimal(config.execution.qty_change_tolerance_steps)
+    sync_mod_cd = timedelta(seconds=max(0, config.execution.min_modify_interval_sec)) if bt.enforce_modify_cooldown else timedelta(0)
+    last_synced_intents_version = -1
+    last_synced_delta: Decimal | None = None
+    last_sync_deferred = False
+    gap_fill_at_limit = bt.gap_fill_at_limit
 
     def emit_fill(
         ts: datetime,
@@ -449,16 +487,30 @@ def run_backtest(
         newly_opened: set[str] = set()
         filled_levels: set[int] = set()
         sold_lots: set[str] = set()
+        had_book_event = False
 
         def eligible(order: SimOrder) -> bool:
             return order.active_ts is not None and order.active_ts < bar_close
 
         def buy_leg() -> None:
+            nonlocal had_book_event
+            entries = book._entries
+            if not entries:
+                return
+            if gap_fill_at_limit:
+                can_skip = True
+                buy_thresh = l if fill_mode == "touch" else (l + tt_gap)
+                for o_ in entries.values():
+                    if not o_.live or o_.price >= buy_thresh:
+                        can_skip = False
+                        break
+                if can_skip:
+                    return
             vol_rem: Decimal | None = None
             if bt.max_bar_volume_share > 0.0:
                 vol_rem = quantize_down(to_decimal(max(0.0, bar.volume * bt.max_bar_volume_share)), step)
             candidates = sorted(
-                (o_ for o_ in book.entry_orders() if eligible(o_)),
+                (o_ for o_ in entries.values() if eligible(o_)),
                 key=lambda x: x.price,
                 reverse=True,
             )
@@ -474,8 +526,9 @@ def run_backtest(
                     # GTX 拒单：生效时买价已高于市价，会变成 taker，交易所直接拒绝
                     book.cancel(order.client_order_id)
                     result.orders_rejected += 1
+                    had_book_event = True
                     continue
-                if not bt.gap_fill_at_limit and o <= p:
+                if not gap_fill_at_limit and o <= p:
                     fill_price = o  # 旧口径：按 open 成交
                 elif (fill_mode == "touch" and l <= p) or (fill_mode == "trade_through" and l <= p - tt_gap):
                     fill_price = p
@@ -496,6 +549,7 @@ def run_backtest(
                 if vol_rem is not None:
                     vol_rem -= qty
                 emit_fill(bar.ts, order, fill_price, qty)
+                had_book_event = True
                 if order.level is not None:
                     filled_levels.add(order.level)
                 # record lots created this bar via ledger order map
@@ -504,11 +558,24 @@ def run_backtest(
                     newly_opened.add(lot_id)
 
         def sell_leg() -> None:
+            nonlocal had_book_event
+            exits = book._exits
+            if not exits:
+                return
+            if gap_fill_at_limit:
+                can_skip = True
+                sell_thresh = h if fill_mode == "touch" else (h - tt_gap)
+                for o_ in exits.values():
+                    if not o_.live or o_.price <= sell_thresh:
+                        can_skip = False
+                        break
+                if can_skip:
+                    return
             vol_rem: Decimal | None = None
             if bt.max_bar_volume_share > 0.0:
                 vol_rem = quantize_down(to_decimal(max(0.0, bar.volume * bt.max_bar_volume_share)), step)
             candidates = sorted(
-                (o_ for o_ in book.exit_orders() if eligible(o_)),
+                (o_ for o_ in exits.values() if eligible(o_)),
                 key=lambda x: x.price,
             )
             for order in candidates:
@@ -523,8 +590,9 @@ def run_backtest(
                 if bt.post_only and first_bar and p < o:
                     book.cancel(order.client_order_id)
                     result.orders_rejected += 1
+                    had_book_event = True
                     continue
-                if not bt.gap_fill_at_limit and o >= p:
+                if not gap_fill_at_limit and o >= p:
                     fill_price = o  # 旧口径：按 open 成交
                 elif (fill_mode == "touch" and h >= p) or (fill_mode == "trade_through" and h >= p + tt_gap):
                     fill_price = p
@@ -545,6 +613,7 @@ def run_backtest(
                 if vol_rem is not None:
                     vol_rem -= qty
                 emit_fill(bar.ts, order, fill_price, qty)
+                had_book_event = True
                 for lid in lids:
                     sold_lots.add(lid)
 
@@ -578,7 +647,27 @@ def run_backtest(
         account = _make_account(ledger, config, c, book, result.funding_paid)
         strategy.evaluate_risk(account, reconcile_ok=True, data_ok=True, ts=bar_close)
         intents = strategy.desired_intents()
-        _sync_orders(book, intents, bar_close, config, strategy, result, bt.enforce_modify_cooldown)
+        cur_iv = strategy._intents_version
+        if (
+            had_book_event
+            or last_sync_deferred
+            or cur_iv != last_synced_intents_version
+            or strategy.delta != last_synced_delta
+        ):
+            last_sync_deferred = _sync_orders(
+                book,
+                intents,
+                bar_close,
+                config,
+                strategy,
+                result,
+                bt.enforce_modify_cooldown,
+                reprice_frac=sync_reprice_frac,
+                tol_steps_dec=sync_tol_steps,
+                mod_cd=sync_mod_cd,
+            )
+            last_synced_intents_version = cur_iv
+            last_synced_delta = strategy.delta
 
         # ---- 5. events & snapshot
         for ev in strategy.drain_events():
@@ -638,83 +727,98 @@ def _sync_orders(
     strategy: StrategyCore,
     result: ReplayResult,
     enforce_cooldown: bool = True,
-) -> None:
-    """Reconcile simulated resting orders against desired intents."""
-    reprice_frac = to_decimal(config.execution.reprice_threshold_delta_frac)
+    *,
+    reprice_frac: Decimal | None = None,
+    tol_steps_dec: Decimal | None = None,
+    mod_cd: timedelta | None = None,
+) -> bool:
+    """Reconcile simulated resting orders against desired intents.
+
+    Returns True if any order modification was deferred by ``min_modify_interval_sec``.
+    """
+    if reprice_frac is None:
+        reprice_frac = to_decimal(config.execution.reprice_threshold_delta_frac)
     delta = strategy.delta or Decimal("0")
     threshold = reprice_frac * delta
-    tol_steps = config.execution.qty_change_tolerance_steps
-    mod_cd = timedelta(seconds=max(0, config.execution.min_modify_interval_sec)) if enforce_cooldown else timedelta(0)
+    if tol_steps_dec is None:
+        tol_steps_dec = to_decimal(config.execution.qty_change_tolerance_steps)
+    if mod_cd is None:
+        mod_cd = timedelta(seconds=max(0, config.execution.min_modify_interval_sec)) if enforce_cooldown else timedelta(0)
+    deferred = False
 
-    desired_entries = [i for i in intents if i.kind is OrderKind.ENTRY]
-    desired_exits = [i for i in intents if i.kind is OrderKind.EXIT]
+    desired_entries: list[OrderIntent] = []
+    desired_exits: list[OrderIntent] = []
+    for i in intents:
+        if i.kind is OrderKind.ENTRY:
+            desired_entries.append(i)
+        else:
+            desired_exits.append(i)
 
     # ---- entries keyed by level
     existing_entries: dict[int, list[SimOrder]] = {}
-    for order in book.entry_orders():
+    for order in book._entries.values():
         if order.level is not None:
             existing_entries.setdefault(order.level, []).append(order)
     desired_levels = {i.level for i in desired_entries}
     for level, orders in existing_entries.items():
-        for order in orders:
-            if level not in desired_levels:
+        if level not in desired_levels:
+            for order in orders:
                 book.cancel(order.client_order_id)
                 result.orders_canceled += 1
 
+    step = config.instrument.step_size
     for intent in desired_entries:
-        orders = existing_entries.get(intent.level or 0, [])
+        lv_key = intent.level or 0
+        orders = existing_entries.get(lv_key)
         # drop duplicate orders on the same level
         keep: SimOrder | None = None
-        for order in orders:
-            if order.client_order_id not in book.orders:
-                continue
-            if keep is None:
-                keep = order
-            else:
-                book.cancel(order.client_order_id)
-                result.orders_canceled += 1
+        if orders:
+            for order in orders:
+                if order.client_order_id not in book.orders:
+                    continue
+                if keep is None:
+                    keep = order
+                else:
+                    book.cancel(order.client_order_id)
+                    result.orders_canceled += 1
         if keep is not None:
-            price_ok = abs(keep.price - intent.price) < threshold or keep.price == intent.price
-            qty_steps = abs(keep.qty - intent.qty) / config.instrument.step_size
-            qty_ok = qty_steps <= to_decimal(tol_steps)
+            price_ok = keep.price == intent.price or abs(keep.price - intent.price) < threshold
+            qty_ok = keep.qty == intent.qty or (abs(keep.qty - intent.qty) / step) <= tol_steps_dec
             if price_ok and qty_ok:
                 continue
-            lv_key = intent.level or 0
             last_m = book.last_entry_mod_ts.get(lv_key)
-            if mod_cd > timedelta(0) and last_m is not None and (now - last_m) < mod_cd:
+            if mod_cd and last_m is not None and (now - last_m) < mod_cd:
+                deferred = True
                 continue
             book.cancel(keep.client_order_id)
             result.orders_canceled += 1
         book.place(intent, now)
-        book.last_entry_mod_ts[intent.level or 0] = now
+        book.last_entry_mod_ts[lv_key] = now
         result.orders_placed += 1
 
     # ---- exits keyed by lot_id
-    def exit_key(intent: OrderIntent) -> tuple[str, ...]:
-        if intent.lot_ids:
-            return tuple(intent.lot_ids)
-        return (intent.lot_id or "",)
-
     existing_exits: dict[tuple[str, ...], SimOrder] = {}
-    for order in book.exit_orders():
+    for order in book._exits.values():
         key = tuple(order.lot_ids) if order.lot_ids else (order.lot_id or "",)
         existing_exits[key] = order
-    desired_keys = {exit_key(i) for i in desired_exits}
+    desired_keys = {tuple(i.lot_ids) if i.lot_ids else (i.lot_id or "",) for i in desired_exits}
     for key, order in existing_exits.items():
         if key not in desired_keys:
             book.cancel(order.client_order_id)
             result.orders_canceled += 1
     for intent in desired_exits:
-        key = exit_key(intent)
+        key = tuple(intent.lot_ids) if intent.lot_ids else (intent.lot_id or "",)
         order = existing_exits.get(key)
         if order is not None and order.client_order_id in book.orders:
             if order.price == intent.price and order.qty == intent.qty:
                 continue
             last_xm = book.last_exit_mod_ts.get(key)
-            if mod_cd > timedelta(0) and last_xm is not None and (now - last_xm) < mod_cd:
+            if mod_cd and last_xm is not None and (now - last_xm) < mod_cd:
+                deferred = True
                 continue
             book.cancel(order.client_order_id)
             result.orders_canceled += 1
         book.place(intent, now)
         book.last_exit_mod_ts[key] = now
         result.orders_placed += 1
+    return deferred

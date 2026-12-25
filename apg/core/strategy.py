@@ -125,6 +125,18 @@ class StrategyCore:
         self._last_reconcile_mismatch_ts: datetime | None = None
         self.effective_stress_drawdown: float = self.config.grid.stress_drawdown
         self.warmup_ready: bool = False
+        # 实例级缓存（绝不使用模块级全局变量，保证多进程/跨候选完全隔离）
+        self._grid_cache: dict = {}
+        self._tp_state_version: int = 0
+        self._intents_version: int = 0
+        self._entry_cache_key: tuple | None = None
+        self._entry_cache_bounds: list[Decimal | None] = [None, None]
+        self._entry_cache_intents: list[OrderIntent] = []
+        self._exit_cache_key: tuple | str | None = None
+        self._exit_cache_any_floored: bool = False
+        self._exit_cache_min_raw_px: Decimal | None = None
+        self._exit_cache_next_age_ts: datetime | None = None
+        self._exit_cache_intents: list[OrderIntent] = []
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -551,6 +563,7 @@ class StrategyCore:
         lot.sell_price = max(lot.target_price, quantize_up(ref, tick))
         lot.high_water = None
         lot.wait_started_ts = None
+        self._tp_state_version += 1
         self._event(
             ts,
             "tp_active",
@@ -811,6 +824,7 @@ class StrategyCore:
             if self.config.grid.anchor_policy == "fill_anchor":
                 self.anchor_price = fill.price
                 self._event(fill.ts, "anchor_fill", {"anchor": str(fill.price), "lot_id": lot.lot_id})
+            self._tp_state_version += 1
             return lot
 
         if fill.side is Side.SELL and fill.kind is OrderKind.EXIT:
@@ -846,6 +860,7 @@ class StrategyCore:
                     "lot_partial_exit",
                     {"lot_id": lot.lot_id, "remaining_qty": str(lot.remaining_qty), "exit_price": str(fill.price)},
                 )
+            self._tp_state_version += 1
             return lot
 
         raise ValueError("unsupported fill")
@@ -861,6 +876,7 @@ class StrategyCore:
             cost_f = lot.remaining_qty * mark_price * r_dec
             self._lot_funding[lot.lot_id] = self._lot_funding.get(lot.lot_id, Decimal("0")) + cost_f
             total += cost_f
+        self._tp_state_version += 1
         return total
 
     # ------------------------------------------------------------------ risk & intents
@@ -917,94 +933,222 @@ class StrategyCore:
     def desired_intents(self) -> list[OrderIntent]:
         if not self.warmup_ready or self.anchor_price is None or self.delta is None:
             return []
-        intents: list[OrderIntent] = []
 
+        gcfg = self.config.grid
+        ecfg = self.config.execution
+        pcfg = self.config.profit
+        recomputed = False
+
+        # ---------------- Entry side (exact interval cache) ----------------
         if self.risk_state in (RiskState.NORMAL, RiskState.WARNING) and self.last_ref_price is not None:
             buy_factor = self.last_risk_eval.buy_factor if self.last_risk_eval else 1.0
-            inv_util = self._inventory_utilization(self.last_ref_price)
-            open_lots = self.ledger.open_lots()
-            occupied = {
-                lot.level
-                for lot in open_lots
-                if lot.level is not None
-            }
-            lot_prices = [
-                lot.entry_price
-                for lot in open_lots
-                if not (self.config.profit.runner_ignore_in_dedup and lot.is_runner)
-            ]
+            need_inv = gcfg.inventory_decay or ecfg.skew_enabled
+            inv_util = self._inventory_utilization(self.last_ref_price) if need_inv else 0.0
             sizing_delta = (
                 max(self.delta_base, self.delta_min)
-                if (self.config.grid.sizing_uses_base_delta and self.delta_base > 0)
+                if (gcfg.sizing_uses_base_delta and self.delta_base > 0)
                 else self.delta
             )
-            if self.config.grid.budget_uses_realized_equity:
+            if gcfg.budget_uses_realized_equity:
                 realized_eq = self.config.initial_equity + self.ledger.realized_pnl
                 sizing_eq = max(self._equity, realized_eq)
-                pos_cost = sum((l.remaining_qty * l.entry_price for l in open_lots), Decimal("0"))
             else:
                 sizing_eq = self._equity
-                pos_cost = None
-            grid = calculate_grid(
-                anchor=self.anchor_price,
-                price=self.last_ref_price,
-                delta=self.delta,
-                equity=sizing_eq,
-                position_qty=self._position_qty,
-                open_buy_qty=Decimal("0"),
-                open_buy_notional=Decimal("0"),
-                inventory_utilization=inv_util,
-                regime_buy_factor=self.regime_engine.buy_factor(self.current_regime),
-                risk_buy_factor=buy_factor,
-                config=self.config.grid,
-                instrument=self.config.instrument,
-                occupied_levels=occupied,
-                open_lot_prices=lot_prices,
-                sizing_delta=sizing_delta,
-                market_price=self.last_close,
-                stress_drawdown_override=self.effective_stress_drawdown,
-                position_cost=pos_cost,
+
+            eff_ceiling = self.last_ref_price
+            if gcfg.post_only_use_market_price and self.last_close is not None and self.last_close > 0:
+                eff_ceiling = min(self.last_ref_price, self.last_close)
+
+            entry_key = (
+                self.warmup_ready,
+                self.anchor_price,
+                self.delta,
+                sizing_delta,
+                self.risk_state,
+                buy_factor,
+                self.current_regime,
+                self.last_ref_price,
+                self.effective_stress_drawdown,
+                self._guard_active,
+                self._rearm_allowance,
+                self.ledger._version,
+                self.ledger._open_qty,
+                sizing_eq,
+                inv_util,
+                gcfg.post_only_use_market_price,
+                gcfg.w_grid_max,
+                gcfg.level_weight_factor,
+                gcfg.level_spacing_growth,
+                gcfg.max_levels,
+                gcfg.first_level_offset_pct,
+                gcfg.grid_bottom_drawdown,
+                gcfg.inventory_decay,
+                gcfg.budget_uses_realized_equity,
+                ecfg.max_active_entries,
+                ecfg.entry_min_gap_pct,
+                ecfg.entry_near_count,
+                ecfg.skew_enabled,
+                pcfg.runner_ignore_in_dedup,
             )
-            cfg = self.config.execution
-            all_levels = sorted(grid.levels, key=lambda l: l.level)
-            eff_max_entries = cfg.max_active_entries
-            if cfg.skew_enabled:
-                span = max(1e-9, cfg.skew_full_util - cfg.skew_start_util)
-                frac = max(0.0, min(1.0, (inv_util - cfg.skew_start_util) / span))
-                skip = int(round(cfg.skew_max_skip_levels * frac))
-                if skip > 0:
-                    all_levels = all_levels[skip:]
-                if eff_max_entries is not None:
-                    factor = 1.0 - (1.0 - cfg.skew_min_entry_factor) * frac
-                    eff_max_entries = max(1, int(round(eff_max_entries * factor)))
-            entry_levels = self._select_entry_levels(all_levels, eff_max_entries)
-            if self._guard_active:
-                entry_levels = []
-                self._entry_slots.clear()
+            max_below, min_above = self._entry_cache_bounds
+            entry_hit = (
+                entry_key == self._entry_cache_key
+                and (max_below is None or eff_ceiling > max_below)
+                and (min_above is None or eff_ceiling <= min_above)
+            )
+            if entry_hit:
+                entry_intents = self._entry_cache_intents
             else:
-                if self._rearm_allowance is not None:
-                    entry_levels = entry_levels[: max(0, self._rearm_allowance)]
-                if eff_max_entries is not None:
-                    entry_levels = entry_levels[: max(0, eff_max_entries)]
-                self._entry_slots = {lvl.level for lvl in entry_levels}
-            for lvl in entry_levels:
-                intents.append(
-                    OrderIntent(
-                        kind=OrderKind.ENTRY,
-                        side=Side.BUY,
-                        price=lvl.price,
-                        qty=lvl.qty,
-                        level=lvl.level,
-                        entry_spacing=lvl.spacing,
+                recomputed = True
+                if self._guard_active:
+                    self._entry_slots.clear()
+                    entry_intents = []
+                    self._entry_cache_bounds[:] = [None, None]
+                else:
+                    open_lots = self.ledger.open_lots()
+                    occupied = {lot.level for lot in open_lots if lot.level is not None}
+                    lot_prices = [
+                        lot.entry_price
+                        for lot in open_lots
+                        if not (pcfg.runner_ignore_in_dedup and lot.is_runner)
+                    ]
+                    pos_cost = (
+                        sum((l.remaining_qty * l.entry_price for l in open_lots), Decimal("0"))
+                        if gcfg.budget_uses_realized_equity
+                        else None
                     )
-                )
+                    bounds: list[Decimal | None] = [None, None]
+                    grid = calculate_grid(
+                        anchor=self.anchor_price,
+                        price=self.last_ref_price,
+                        delta=self.delta,
+                        equity=sizing_eq,
+                        position_qty=self._position_qty,
+                        open_buy_qty=Decimal("0"),
+                        open_buy_notional=Decimal("0"),
+                        inventory_utilization=inv_util,
+                        regime_buy_factor=self.regime_engine.buy_factor(self.current_regime),
+                        risk_buy_factor=buy_factor,
+                        config=gcfg,
+                        instrument=self.config.instrument,
+                        occupied_levels=occupied,
+                        open_lot_prices=lot_prices,
+                        sizing_delta=sizing_delta,
+                        market_price=self.last_close,
+                        stress_drawdown_override=self.effective_stress_drawdown,
+                        position_cost=pos_cost,
+                        _cache=self._grid_cache,
+                        _out_bounds=bounds,
+                    )
+                    all_levels = sorted(grid.levels, key=lambda l: l.level)
+                    eff_max_entries = ecfg.max_active_entries
+                    if ecfg.skew_enabled:
+                        span = max(1e-9, ecfg.skew_full_util - ecfg.skew_start_util)
+                        frac = max(0.0, min(1.0, (inv_util - ecfg.skew_start_util) / span))
+                        skip = int(round(ecfg.skew_max_skip_levels * frac))
+                        if skip > 0:
+                            all_levels = all_levels[skip:]
+                        if eff_max_entries is not None:
+                            factor = 1.0 - (1.0 - ecfg.skew_min_entry_factor) * frac
+                            eff_max_entries = max(1, int(round(eff_max_entries * factor)))
+                    entry_levels = self._select_entry_levels(all_levels, eff_max_entries)
+                    if self._rearm_allowance is not None:
+                        entry_levels = entry_levels[: max(0, self._rearm_allowance)]
+                    if eff_max_entries is not None:
+                        entry_levels = entry_levels[: max(0, eff_max_entries)]
+                    self._entry_slots = {lvl.level for lvl in entry_levels}
+                    entry_intents = [
+                        OrderIntent(
+                            kind=OrderKind.ENTRY,
+                            side=Side.BUY,
+                            price=lvl.price,
+                            qty=lvl.qty,
+                            level=lvl.level,
+                            entry_spacing=lvl.spacing,
+                        )
+                        for lvl in entry_levels
+                    ]
+                    self._entry_cache_bounds[:] = bounds
+                self._entry_cache_key = entry_key
+                self._entry_cache_intents = entry_intents
+        else:
+            entry_key = ("inactive", self.risk_state, self.last_ref_price)
+            if self._entry_cache_key != entry_key:
+                recomputed = True
+                self._entry_cache_key = entry_key
+                self._entry_cache_bounds[:] = [None, None]
+                self._entry_cache_intents = []
+            entry_intents = []
+
+        # ---------------- Exit side (exact interval & time cache) ----------------
+        if not self.ledger._open_ids:
+            if self._tp_slots:
+                self._tp_slots.clear()
+            if self._exit_cache_key != "empty":
+                recomputed = True
+                self._exit_cache_key = "empty"
+                self._exit_cache_any_floored = False
+                self._exit_cache_min_raw_px = None
+                self._exit_cache_next_age_ts = None
+                self._exit_cache_intents = []
+            if recomputed:
+                self._intents_version += 1
+            return list(entry_intents)
 
         tick = self.config.instrument.tick_size
-        market_floor = (
-            quantize_up(self.last_close, tick) if self.last_close is not None else None
-        )
-        pcfg = self.config.profit
+        market_floor = quantize_up(self.last_close, tick) if self.last_close is not None else None
         now_ts = self._last_eval_ts
+        shave_possible = (
+            pcfg.profit_shave_enabled
+            and self._shave_pool > 0
+            and now_ts is not None
+            and self.current_regime is not Regime.UP_TREND
+        )
+        exit_inv = (
+            self._inventory_utilization(self.last_ref_price or self.last_close or Decimal("0"))
+            if pcfg.basket_recycle_mode != "off"
+            else 0.0
+        )
+        exit_key = (
+            self.ledger._version,
+            self._tp_state_version,
+            self.current_regime,
+            exit_inv,
+            shave_possible,
+            pcfg.age_decay_tp_enabled,
+            pcfg.age_decay_apply_to_runners,
+            pcfg.age_decay_start_hours,
+            pcfg.age_decay_span_hours,
+            pcfg.age_decay_floor_g,
+            pcfg.accrue_funding_to_lot_tp,
+            pcfg.basket_recycle_mode,
+            ecfg.max_active_tp,
+            ecfg.tp_min_gap_pct,
+            ecfg.tp_near_count,
+            ecfg.tp_priority,
+            ecfg.tp_aggregate_enabled,
+        )
+        if not shave_possible:
+            exit_hit = (
+                exit_key == self._exit_cache_key
+                and not self._exit_cache_any_floored
+                and (
+                    market_floor is None
+                    or self._exit_cache_min_raw_px is None
+                    or market_floor <= self._exit_cache_min_raw_px
+                )
+                and (
+                    not pcfg.age_decay_tp_enabled
+                    or self._exit_cache_next_age_ts is None
+                    or (now_ts is not None and now_ts < self._exit_cache_next_age_ts)
+                )
+            )
+            if exit_hit:
+                if recomputed:
+                    self._intents_version += 1
+                return entry_intents + self._exit_cache_intents
+
+        recomputed = True
         open_active = [
             lot
             for lot in self.ledger.open_lots()
@@ -1012,12 +1156,7 @@ class StrategyCore:
         ]
         shave_lot_id: str | None = None
         shave_sell_px: Decimal | None = None
-        if (
-            pcfg.profit_shave_enabled
-            and self._shave_pool > 0
-            and now_ts is not None
-            and self.current_regime is not Regime.UP_TREND
-        ):
+        if shave_possible:
             non_runners = [l for l in open_active if not l.is_runner]
             if non_runners:
                 top_lot = max(non_runners, key=lambda l: (l.entry_price, l.lot_id))
@@ -1038,6 +1177,11 @@ class StrategyCore:
                             shave_sell_px = cand_px
 
         candidates: list[tuple[Lot, OrderIntent]] = []
+        any_floored = False
+        min_raw_px: Decimal | None = None
+        next_age_ts: datetime | None = None
+        age_start_h = pcfg.age_decay_start_hours
+        age_start_next_step = math.floor(age_start_h) + 1
         for lot in open_active:
             price = lot.sell_price
             assert price is not None
@@ -1053,9 +1197,10 @@ class StrategyCore:
                 and lot.lot_id != shave_lot_id
             ):
                 age_h_step = math.floor((now_ts - lot.entry_time).total_seconds() / 3600.0)
-                if age_h_step > pcfg.age_decay_start_hours:
+                if age_h_step > age_start_h:
+                    lot_next_ts = lot.entry_time + timedelta(hours=age_h_step + 1)
                     span = max(1.0, pcfg.age_decay_span_hours)
-                    alpha = min(1.0, (age_h_step - pcfg.age_decay_start_hours) / span)
+                    alpha = min(1.0, (age_h_step - age_start_h) / span)
                     g0 = float(lot.target_profit_rate)
                     gf = pcfg.age_decay_floor_g
                     if g0 > gf:
@@ -1068,16 +1213,23 @@ class StrategyCore:
                         )
                     elif fund_acc > 0:
                         price = quantize_up(price + fund_acc / lot.remaining_qty, tick)
-                elif fund_acc > 0:
-                    price = quantize_up(price + fund_acc / lot.remaining_qty, tick)
+                else:
+                    lot_next_ts = lot.entry_time + timedelta(hours=age_start_next_step)
+                    if fund_acc > 0:
+                        price = quantize_up(price + fund_acc / lot.remaining_qty, tick)
+                if next_age_ts is None or lot_next_ts < next_age_ts:
+                    next_age_ts = lot_next_ts
             elif lot.lot_id == shave_lot_id and shave_sell_px is not None:
                 price = shave_sell_px
             elif fund_acc > 0:
                 price = quantize_up(price + fund_acc / lot.remaining_qty, tick)
 
+            if min_raw_px is None or price < min_raw_px:
+                min_raw_px = price
             # post-only：新挂出的卖单不能低于当前价；若被限速延迟挂单时价格已涨过目标，按当前价挂
             if market_floor is not None and price < market_floor:
                 price = market_floor
+                any_floored = True
             candidates.append(
                 (
                     lot,
@@ -1092,10 +1244,30 @@ class StrategyCore:
             )
         selected_input = self._apply_basket_recycle(candidates, market_floor)
         selected = self._select_exit_slots(selected_input)
-        if self.config.execution.tp_aggregate_enabled and len(selected) > 1:
+        if ecfg.tp_aggregate_enabled and len(selected) > 1:
             selected = self._aggregate_exits(selected)
-        intents.extend(intent for _, intent in selected)
-        return intents
+        exit_intents = [intent for _, intent in selected]
+
+        if not shave_possible and pcfg.basket_recycle_mode == "off":
+            self._exit_cache_key = exit_key
+            self._exit_cache_any_floored = any_floored
+            self._exit_cache_min_raw_px = min_raw_px
+            self._exit_cache_next_age_ts = next_age_ts
+            self._exit_cache_intents = exit_intents
+        elif not shave_possible:
+            # basket_recycle 内部也可能受 market_floor 影响，保守检查 any_floored / min_raw_px
+            self._exit_cache_key = exit_key
+            self._exit_cache_any_floored = True
+            self._exit_cache_min_raw_px = min_raw_px
+            self._exit_cache_next_age_ts = next_age_ts
+            self._exit_cache_intents = exit_intents
+        else:
+            self._exit_cache_key = None
+            self._exit_cache_intents = []
+
+        if recomputed:
+            self._intents_version += 1
+        return entry_intents + exit_intents
 
     def _make_group_exit_pair(
         self,
@@ -1245,11 +1417,13 @@ class StrategyCore:
             return []
         near_k = max(0, min(cfg.entry_near_count, max_n))
         gap = to_decimal(cfg.entry_min_gap_pct)
-        valid = {lvl.level: lvl for lvl in levels}
-        self._entry_slots = {lv for lv in self._entry_slots if lv in valid}
+        has_gap = gap > 0
+        valid_levels = {lvl.level for lvl in levels}
+        self._entry_slots = {lv for lv in self._entry_slots if lv in valid_levels}
 
         selected: list = list(levels[:near_k])
         selected_levels = {lvl.level for lvl in selected}
+        selected_prices = [x.price for x in selected]
 
         # 保留粘性的远场档位（按档位从近到远；不满足间隔或超上限则放弃）
         for lvl in levels:
@@ -1257,20 +1431,36 @@ class StrategyCore:
                 break
             if lvl.level not in self._entry_slots or lvl.level in selected_levels:
                 continue
-            prices = [x.price for x in selected]
-            if self._gap_ok(lvl.price, prices, gap):
+            ok = True
+            if has_gap:
+                px = lvl.price
+                for p in selected_prices:
+                    hi = p if p >= px else px
+                    if abs(p - px) < gap * hi:
+                        ok = False
+                        break
+            if ok:
                 selected.append(lvl)
                 selected_levels.add(lvl.level)
+                selected_prices.append(lvl.price)
         # 补满剩余槽位
         for lvl in levels:
             if len(selected) >= max_n:
                 break
             if lvl.level in selected_levels:
                 continue
-            prices = [x.price for x in selected]
-            if self._gap_ok(lvl.price, prices, gap):
+            ok = True
+            if has_gap:
+                px = lvl.price
+                for p in selected_prices:
+                    hi = p if p >= px else px
+                    if abs(p - px) < gap * hi:
+                        ok = False
+                        break
+            if ok:
                 selected.append(lvl)
                 selected_levels.add(lvl.level)
+                selected_prices.append(lvl.price)
         selected.sort(key=lambda l: l.level)
         return selected
 
@@ -1288,6 +1478,8 @@ class StrategyCore:
             return []
         near_k = max(0, min(cfg.tp_near_count, max_n))
         gap = to_decimal(cfg.tp_min_gap_pct)
+        has_gap = gap > 0
+        by_price = sorted(candidates, key=lambda x: (x[1].price, x[0].lot_id))
         if cfg.tp_priority == "oldest":
             by_priority = sorted(candidates, key=lambda x: (x[0].entry_time, x[0].lot_id))
             near = by_priority[:near_k]
@@ -1295,13 +1487,12 @@ class StrategyCore:
             by_priority = sorted(candidates, key=lambda x: (-x[0].entry_price, x[0].lot_id))
             near = by_priority[:near_k]
         else:
-            by_priority = sorted(candidates, key=lambda x: (x[1].price, x[0].lot_id))
-            near = by_priority[:near_k]
+            near = by_price[:near_k]
         selected: list[tuple[Lot, OrderIntent]] = list(near)
         selected_ids = {lot.lot_id for lot, _ in selected}
+        selected_prices = [x[1].price for x in selected]
         valid_ids = {lot.lot_id for lot, _ in candidates}
         self._tp_slots = {lid: None for lid in self._tp_slots if lid in valid_ids}
-        by_price = sorted(candidates, key=lambda x: (x[1].price, x[0].lot_id))
 
         # 保留粘性槽位（按价格从低到高）
         for pair in by_price:
@@ -1310,10 +1501,18 @@ class StrategyCore:
                 break
             if lot.lot_id not in self._tp_slots or lot.lot_id in selected_ids:
                 continue
-            prices = [x[1].price for x in selected]
-            if self._gap_ok(intent.price, prices, gap):
+            ok = True
+            if has_gap:
+                px = intent.price
+                for p in selected_prices:
+                    hi = p if p >= px else px
+                    if abs(p - px) < gap * hi:
+                        ok = False
+                        break
+            if ok:
                 selected.append(pair)
                 selected_ids.add(lot.lot_id)
+                selected_prices.append(intent.price)
         # 补满剩余槽位（按价格从低到高）
         for pair in by_price:
             lot, intent = pair
@@ -1321,10 +1520,18 @@ class StrategyCore:
                 break
             if lot.lot_id in selected_ids:
                 continue
-            prices = [x[1].price for x in selected]
-            if self._gap_ok(intent.price, prices, gap):
+            ok = True
+            if has_gap:
+                px = intent.price
+                for p in selected_prices:
+                    hi = p if p >= px else px
+                    if abs(p - px) < gap * hi:
+                        ok = False
+                        break
+            if ok:
                 selected.append(pair)
                 selected_ids.add(lot.lot_id)
+                selected_prices.append(intent.price)
         self._tp_slots = {lot.lot_id: None for lot, _ in selected}
         return sorted(selected, key=lambda x: (x[1].price, x[0].lot_id))
 

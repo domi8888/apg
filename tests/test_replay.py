@@ -242,3 +242,64 @@ def test_load_csv_roundtrip(workdir):
     assert len(bars) == 2
     assert bars[0].ts == T0
     assert bars[1].close == 101.5
+
+
+def test_quantize_fast_path_and_fallback():
+    from decimal import ROUND_DOWN, ROUND_UP
+    from apg.core.types import quantize_down, quantize_up
+
+    for step in (Decimal("1"), Decimal("0.1"), Decimal("0.001"), Decimal("0.5"), Decimal("0.05")):
+        for val in (Decimal("0"), Decimal("123.4567"), Decimal("-123.4567"), Decimal("85000.19")):
+            exp_down = (val / step).to_integral_value(rounding=ROUND_DOWN) * step
+            exp_up = (val / step).to_integral_value(rounding=ROUND_UP) * step
+            assert quantize_down(val, step) == exp_down
+            assert quantize_up(val, step) == exp_up
+
+
+def test_bar_aggregator_5m_equivalence():
+    from apg.backtest.replay import BarAggregator
+
+    agg = BarAggregator(5)
+    completed = []
+    for i in range(12):
+        b = _bar(i, o=100.0 + i, h=102.0 + i, l=99.0 + i, c=101.0 + i)
+        bar_out, close_ts = agg.update(b)
+        if bar_out is not None:
+            completed.append((bar_out, close_ts))
+    assert len(completed) == 2
+    b0, ts0 = completed[0]
+    assert b0.ts == T0
+    assert b0.open == 100.0
+    assert b0.high == 106.0
+    assert b0.low == 99.0
+    assert b0.close == 105.0
+    assert b0.volume == 5.0
+    assert ts0 == T0 + timedelta(minutes=5)
+    b1, ts1 = completed[1]
+    assert b1.ts == T0 + timedelta(minutes=5)
+    assert ts1 == T0 + timedelta(minutes=10)
+
+
+def test_desired_intents_cache_invalidation_on_mutation():
+    cfg = _cfg()
+    cfg.grid.post_only_use_market_price = True
+    s = _prewarmed_strategy(cfg)
+    first = s.desired_intents()
+    assert first
+    # Mutate anchor externally -> cache must invalidate
+    s.anchor_price = s.anchor_price - Decimal("1.0")
+    second = s.desired_intents()
+    assert second[0].price != first[0].price
+    # Mutate delta externally -> cache must invalidate
+    s.delta = s.delta + Decimal("0.2")
+    third = s.desired_intents()
+    assert third[0].price != second[0].price
+    # Mutate last_close below highest resting bid -> post-only ceiling must invalidate
+    top_bid = third[0].price
+    s.last_close = top_bid - Decimal("0.1")
+    fourth = s.desired_intents()
+    assert all(i.price < s.last_close for i in fourth)
+    # Caller mutating returned list must not corrupt internal cache
+    fourth.clear()
+    fifth = s.desired_intents()
+    assert fifth and all(i.price < s.last_close for i in fifth)

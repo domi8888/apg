@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 from enum import Enum
 
 
@@ -91,11 +91,26 @@ def to_decimal(value: object) -> Decimal:
     return Decimal(str(value))
 
 
+def _is_power_of_ten_step(step: Decimal) -> bool:
+    t = step.as_tuple()
+    return (not t.sign) and t.digits == (1,) and isinstance(t.exponent, int) and t.exponent <= 0
+
+
 def quantize_down(value: Decimal, step: Decimal) -> Decimal:
+    if _is_power_of_ten_step(step):
+        try:
+            return value.quantize(step, rounding=ROUND_DOWN)
+        except InvalidOperation:
+            pass
     return (value / step).to_integral_value(rounding=ROUND_DOWN) * step
 
 
 def quantize_up(value: Decimal, step: Decimal) -> Decimal:
+    if _is_power_of_ten_step(step):
+        try:
+            return value.quantize(step, rounding=ROUND_UP)
+        except InvalidOperation:
+            pass
     return (value / step).to_integral_value(rounding=ROUND_UP) * step
 
 
