@@ -1,6 +1,7 @@
 """Unit tests for APG V3 institutional enhancements:
 - Post-only market-price ceiling (zero GTX crossing buy intents)
-- Glitch-free ema_elastic re-anchor (min_ref cap + offset-before-compare)
+- Glitch-free ema_band_lower anchor (min of EMA band capped by close, zero thrashing)
+- Independent first_level_offset_pct decoupling first-level pullback from delta
 - Cumulative step quantization & weighted/two-tier sizing within strict budget
 - Zero-loss basket & top-pair recycle exits (strictly positive net realized PnL)
 """
@@ -107,30 +108,73 @@ def test_front_loaded_and_two_tier_weights_preserve_total_budget() -> None:
     assert total_notional <= Decimal("6000")
 
 
-def test_ema_elastic_min_ref_prevents_downtrend_up_yank_and_thrashing() -> None:
+def test_ema_band_lower_caps_by_close_on_drop_and_never_yanks_up() -> None:
     cfg = make_test_config()
-    cfg.grid.reanchor_up_use_min_ref = True
-    cfg.grid.anchor_ema_bars = 20
+    cfg.grid.anchor_policy = "ema_band_lower"
+    cfg.grid.anchor_band_ema_minutes = [60, 120, 240]
+    cfg.grid.anchor_band_cap_by_price = True
     core = StrategyCore(cfg)
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    # Warm up at 50,000 then drop price to 48,500 while slow EMA is still ~49,700
+    # Warm up at 50,000 then drop price to 48,500 while all 3 EMAs are still > 49,000
     for i in range(40):
         px = 50000.0 if i < 35 else 48500.0
         b = Bar(ts=t0 + timedelta(minutes=5 * i), open=px, high=px + 30, low=px - 30, close=px, volume=10.0)
         core.on_indicator_bar(b)
-    # Reset anchor at current pullback as window start does
-    core.anchor_price = None
-    core._update_anchor(core.last_ref_price, core.delta, t0 + timedelta(minutes=200))
-    init_anchor = core.anchor_price
-    assert init_anchor is not None and init_anchor <= Decimal("48750")
+    assert core.anchor_price == Decimal("48500.0")
     core.drain_events()
-    # Feed more bars at 48,500 while slow EMA > 49,000: must NOT yank anchor up
+    # Feed more bars at 48,500 while all 3 EMAs > 48,500: must NOT yank anchor up
     for j in range(10):
         b = Bar(ts=t0 + timedelta(minutes=205 + 5 * j), open=48500.0, high=48520.0, low=48480.0, close=48500.0, volume=10.0)
         core.on_indicator_bar(b)
-    up_events = [e for e in core.drain_events() if e[1] == "anchor_ema_up"]
+    up_events = [e for e in core.drain_events() if e[1] == "anchor_band_up"]
     assert len(up_events) == 0
-    assert core.anchor_price <= Decimal("48750")
+    assert core.anchor_price == Decimal("48500.0")
+
+
+def test_first_level_offset_pct_linear_and_geometric() -> None:
+    anchor = Decimal("50000")
+    delta = Decimal("100")  # 0.2%
+
+    # Linear (growth == 0): 0.0 matches anchor - delta; 0.004 sets Bid_1 = 49800, Bid_2 = 49700
+    for growth in (0.0, 0.1):
+        cfg0 = make_test_config()
+        cfg0.grid.level_spacing_growth = growth
+        cfg0.grid.first_level_offset_pct = 0.0
+        g0 = calculate_grid(
+            anchor=anchor, price=anchor, delta=delta, equity=Decimal("6000"),
+            position_qty=Decimal("0"), open_buy_qty=Decimal("0"), open_buy_notional=Decimal("0"),
+            inventory_utilization=0.0, regime_buy_factor=1.0, risk_buy_factor=1.0,
+            config=cfg0.grid, instrument=cfg0.instrument,
+        )
+        assert g0.levels[0].price == Decimal("49900.0")
+        assert g0.levels[0].spacing == delta
+
+        # Small offset (< delta/anchor = 0.2%) falls back to anchor - delta
+        cfg_small = make_test_config()
+        cfg_small.grid.level_spacing_growth = growth
+        cfg_small.grid.first_level_offset_pct = 0.001
+        g_small = calculate_grid(
+            anchor=anchor, price=anchor, delta=delta, equity=Decimal("6000"),
+            position_qty=Decimal("0"), open_buy_qty=Decimal("0"), open_buy_notional=Decimal("0"),
+            inventory_utilization=0.0, regime_buy_factor=1.0, risk_buy_factor=1.0,
+            config=cfg_small.grid, instrument=cfg_small.instrument,
+        )
+        assert g_small.levels[0].price == g0.levels[0].price
+
+        # Larger offset (0.4% = 200 > delta=100) places Bid_1 at 49800 and keeps spacing == delta
+        cfg_off = make_test_config()
+        cfg_off.grid.level_spacing_growth = growth
+        cfg_off.grid.first_level_offset_pct = 0.004
+        g_off = calculate_grid(
+            anchor=anchor, price=anchor, delta=delta, equity=Decimal("6000"),
+            position_qty=Decimal("0"), open_buy_qty=Decimal("0"), open_buy_notional=Decimal("0"),
+            inventory_utilization=0.0, regime_buy_factor=1.0, risk_buy_factor=1.0,
+            config=cfg_off.grid, instrument=cfg_off.instrument,
+        )
+        assert g_off.levels[0].price == Decimal("49800.0")
+        assert g_off.levels[0].spacing == delta
+        expected_step2 = Decimal("110.0") if growth > 0 else Decimal("100.0")
+        assert g_off.levels[1].price == Decimal("49800.0") - expected_step2
 
 
 def test_basket_and_top_pair_recycle_strictly_positive_net_profit() -> None:

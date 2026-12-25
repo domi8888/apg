@@ -199,12 +199,15 @@ def test_risk_extreme_vol_atr_guard():
     assert ev_crash.state is RiskState.HIGH_RISK
 
 
-def test_ema_elastic_anchor_locks_with_inventory_and_tracks_ema_when_flat():
+def test_ema_band_lower_locks_with_inventory_and_tracks_exact_min_when_flat():
     cfg = make_test_config()
-    cfg.grid.anchor_ema_bars = 10
-    cfg.grid.reanchor_up_threshold_delta = 1.0
-    cfg.grid.reanchor_up_offset_pct = 0.0
+    cfg.grid.anchor_policy = "ema_band_lower"
+    cfg.grid.anchor_band_ema_minutes = [60, 120, 240]
+    cfg.grid.anchor_band_cap_by_price = True
     core = StrategyCore(cfg)
+
+    # Timeframe mapping: 5m -> (12, 24, 48) bars
+    assert [e._period for e in core.anchor_band_emas] == [12, 24, 48]
 
     # Feed 40 steady bars at 50000 to warm up
     ts = T0
@@ -213,9 +216,9 @@ def test_ema_elastic_anchor_locks_with_inventory_and_tracks_ema_when_flat():
         ts += timedelta(minutes=5)
     assert core.warmup_ready
     anchor_initial = core.anchor_price
-    assert anchor_initial is not None
+    assert anchor_initial == Decimal("50000.0")
 
-    # Open a lot -> anchor must stay LOCKED even if price & slow EMA surge
+    # Open a lot -> anchor must stay LOCKED even if price & all band EMAs surge
     core.on_fill(
         Fill(
             ts=ts,
@@ -234,7 +237,7 @@ def test_ema_elastic_anchor_locks_with_inventory_and_tracks_ema_when_flat():
         ts += timedelta(minutes=5)
     assert core.anchor_price == anchor_initial
 
-    # Close the lot -> now flat -> anchor tracks slow EMA upward cleanly
+    # Close the lot -> now flat -> anchor tracks min(EMA1h, EMA2h, EMA4h, close) with NO hysteresis
     lot_id = core.ledger.open_lots()[0].lot_id
     core.on_fill(
         Fill(
@@ -249,12 +252,65 @@ def test_ema_elastic_anchor_locks_with_inventory_and_tracks_ema_when_flat():
         )
     )
     core.on_indicator_bar(Bar(ts=ts, open=54000, high=54150, low=53850, close=54000), ts_close=ts + timedelta(minutes=5))
+    expected = min(e.value for e in core.anchor_band_emas)
+    assert core.anchor_price is not None
+    assert abs(float(core.anchor_price) - expected) <= 0.1
     assert core.anchor_price > anchor_initial
+
+
+def test_ema_band_lower_v_bounce_uses_middle_2h_ema_and_maps_timeframes():
+    for tf, expected_periods in [("1m", [60, 120, 240]), ("5m", [12, 24, 48]), ("15m", [4, 8, 16])]:
+        c = make_test_config()
+        c.indicators.indicator_timeframe = tf  # type: ignore[assignment]
+        c.grid.anchor_policy = "ema_band_lower"
+        c.grid.anchor_band_ema_minutes = [60, 120, 240]
+        assert [e._period for e in StrategyCore(c).anchor_band_emas] == expected_periods
+
+    # Construct a V-shaped drop + bounce where EMA2h is strictly lower than both EMA1h and EMA4h
+    cfg = make_test_config()
+    cfg.grid.anchor_policy = "ema_band_lower"
+    cfg.grid.anchor_band_ema_minutes = [60, 120, 240]
+    cfg.grid.anchor_band_cap_by_price = True
+    core = StrategyCore(cfg)
+    ts = T0
+    for px in [50000.0] * 100 + [46000.0] * 12 + [51000.0] * 5:
+        core.on_indicator_bar(Bar(ts=ts, open=px, high=px + 20, low=px - 20, close=px), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    e1h, e2h, e4h = [e.value for e in core.anchor_band_emas]
+    assert e1h is not None and e2h is not None and e4h is not None
+    assert e2h < e1h and e2h < e4h, f"expected EMA2h lowest in V-bounce, got {e1h:.1f}, {e2h:.1f}, {e4h:.1f}"
+    assert core.anchor_price is not None
+    assert abs(float(core.anchor_price) - e2h) <= 0.1
+
+
+def test_ema_band_lower_stays_strictly_locked_with_only_runners_open():
+    cfg = make_test_config()
+    cfg.grid.anchor_policy = "ema_band_lower"
+    cfg.profit.runner_enabled = True
+    cfg.profit.runner_min_drop_pct = 0.01
+    cfg.profit.runner_level_mod = 1
+    cfg.profit.runner_max_budget_frac = 0.5
+    cfg.profit.runner_allow_reanchor_when_only_runners = True  # ignored by ema_band_lower
+    core = StrategyCore(cfg)
+    ts = T0
+    for _ in range(30):
+        core.on_indicator_bar(Bar(ts=ts, open=45000, high=45100, low=44900, close=45000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    core.anchor_price = Decimal("45000.0")
+    lot = core.on_fill(
+        Fill(ts=ts, client_order_id="R1", side=Side.BUY, price=Decimal("43200"), qty=Decimal("0.010"),
+             kind=OrderKind.ENTRY, level=1, entry_spacing=Decimal("200"), order_id="R1")
+    )
+    assert lot is not None and lot.is_runner
+    for _ in range(25):
+        core.on_indicator_bar(Bar(ts=ts, open=47000, high=47100, low=46900, close=47000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core.anchor_price == Decimal("45000.0")
 
 
 def test_runner_lot_retains_dip_inventory_above_anchor_and_respects_cap():
     cfg = make_test_config()
-    cfg.grid.anchor_ema_bars = 10
+    cfg.grid.anchor_policy = "elastic"
     cfg.profit.runner_enabled = True
     cfg.profit.runner_min_drop_pct = 0.02
     cfg.profit.runner_level_mod = 3
@@ -303,7 +359,7 @@ def test_runner_lot_retains_dip_inventory_above_anchor_and_respects_cap():
     assert lot_capped is not None and not lot_capped.is_runner
     assert lot_capped.target_price < Decimal("45000")
 
-    # Close the two normal lots; only runners remain -> ema_elastic allows anchor to track upward
+    # Close the two normal lots; only runners remain -> elastic allows anchor to track upward
     for l in (lot_shallow, lot_capped):
         core.on_fill(
             Fill(ts=ts, client_order_id=f"X_{l.lot_id}", side=Side.SELL, price=Decimal("45000"),

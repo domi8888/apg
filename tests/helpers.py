@@ -14,7 +14,7 @@ def make_test_config() -> APGConfig:
     cfg.instrument.maker_fee_rate = Decimal("0")
     cfg.instrument.taker_fee_rate = Decimal("0")
     cfg.grid.adaptive_unified_enabled = True
-    cfg.grid.anchor_policy = "ema_elastic"
+    cfg.grid.anchor_policy = "ema_band_lower"
     cfg.grid.w_grid_max = 1.0
     cfg.grid.min_order_notional_floor = True
     cfg.profit.dynamic_profit_enabled = True

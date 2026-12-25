@@ -279,15 +279,24 @@ def calculate_grid(
         else Decimal("0")
     )
     used = Decimal("0")
+    first_gap = (
+        max(delta, anchor * to_decimal(config.first_level_offset_pct))
+        if config.first_level_offset_pct > 0
+        else delta
+    )
     if growth > 0.0:
         g_dec = to_decimal(growth)
         one_plus_g = Decimal("1") + g_dec
         cum_offset = Decimal("0")
         step_k = delta
         for level in range(1, config.max_levels + 1):
-            cum_offset += step_k
+            if level == 1:
+                cum_offset = first_gap
+                cur_step = delta
+            else:
+                cum_offset += step_k
+                cur_step = step_k
             raw_price = anchor - cum_offset
-            cur_step = step_k
             step_k = (step_k * one_plus_g).quantize(Decimal("0.000001"))
             bid = quantize_down(raw_price, tick)
             if bid <= 0:
@@ -314,12 +323,12 @@ def calculate_grid(
     else:
         dedup_gap = delta * dedup_frac if dedup_frac > 0 else Decimal("0")
         start_level = 1
-        if not use_weighted and anchor > eff_ceiling and delta > 0:
-            skip_above = int((anchor - eff_ceiling) // delta)
+        if not use_weighted and (anchor - first_gap) > eff_ceiling and delta > 0:
+            skip_above = int(((anchor - first_gap) - eff_ceiling) // delta) + 1
             if skip_above > 1:
                 start_level = skip_above
         for level in range(start_level, config.max_levels + 1):
-            raw_price = anchor - delta * level
+            raw_price = anchor - first_gap - delta * (level - 1)
             bid = quantize_down(raw_price, tick)
             if bid <= 0:
                 break

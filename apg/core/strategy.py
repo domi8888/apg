@@ -56,12 +56,11 @@ class StrategyCore:
         self.ema_slow = EMA(ic.ema_slow)
         self.adx = ADX(ic.adx_period)
         self.ref_ema = EMA(ic.reference_ema_period)
-        self.anchor_ema = EMA(max(1, self.config.grid.anchor_ema_bars))
-        self.anchor_macro_ema = (
-            EMA(self.config.grid.anchor_macro_ema_bars)
-            if self.config.grid.anchor_macro_ema_bars > 0
-            else None
-        )
+        self.trend_ema = EMA(max(1, self.config.grid.trend_ema_bars))
+        tf_min = self.config.indicators.timeframe_minutes
+        self.anchor_band_emas: list[EMA] = [
+            EMA(max(1, round(m / tf_min))) for m in self.config.grid.anchor_band_ema_minutes
+        ]
         self.regime_engine = RegimeEngine(self.config.regime)
         self.fill_rate = FillRateController(self.config.fill_rate)
         self.ledger = LotLedger(self.config.instrument.tick_size)
@@ -119,7 +118,6 @@ class StrategyCore:
         self._events: list[tuple[datetime, str, dict]] = []
         self._last_fill_rate_records: int = 0
         self._closed_lot_history: list[tuple[Decimal, Decimal]] = []
-        self._flat_bars_streak: int = 0
         self._shave_pool: Decimal = Decimal("0")
         self._lot_funding: dict[str, Decimal] = {}
         self._last_eval_ts: datetime | None = None
@@ -173,6 +171,21 @@ class StrategyCore:
         self._price_min_dq.clear()
         self._price_head_seq = self._price_seq
 
+    def _compute_ema_band_lower(self, close_price: Decimal) -> Decimal | None:
+        vals = [to_decimal(ema.value) for ema in self.anchor_band_emas if ema.value is not None]
+        if not vals:
+            return None
+        target = min(vals)
+        if self.config.grid.anchor_band_cap_by_price:
+            target = min(target, close_price)
+        return target.quantize(self.config.instrument.tick_size)
+
+    @property
+    def anchor_band_lower(self) -> Decimal | None:
+        if self.last_close is None:
+            return None
+        return self._compute_ema_band_lower(self.last_close)
+
     def _fill_timestamps(self, now: datetime) -> list[datetime]:
         cfg = self.config.fill_rate
         source = self._recent_entry_ts if cfg.count_fills == "entries" else self._recent_fill_ts
@@ -193,9 +206,9 @@ class StrategyCore:
         self.ema_slow.update(close)
         adx_val = self.adx.update(bar.high, bar.low, close)
         ref_ema_val = self.ref_ema.update(close)
-        self.anchor_ema.update(close)
-        if self.anchor_macro_ema is not None:
-            self.anchor_macro_ema.update(close)
+        self.trend_ema.update(close)
+        for ema in self.anchor_band_emas:
+            ema.update(close)
 
         if atr_val is not None and close > 0:
             atr_ratio = atr_val / close
@@ -241,18 +254,14 @@ class StrategyCore:
             and sigma is not None
         )
 
-        if self.ledger.open_lots():
-            self._flat_bars_streak = 0
-        else:
-            self._flat_bars_streak += 1
         self._last_eval_ts = ts_close
 
         if self.config.grid.dynamic_stress_drawdown_enabled and sigma is not None:
             gcfg = self.config.grid
             sigma_daily = sigma * math.sqrt(self.bars_per_day)
             bear = (
-                self.anchor_ema.value is not None
-                and float(ref_price) < float(self.anchor_ema.value)
+                self.trend_ema.value is not None
+                and float(ref_price) < float(self.trend_ema.value)
             )
             raw_d = gcfg.dynamic_d_vol_mult * sigma_daily + (gcfg.dynamic_d_bear_Bonus if bear else 0.0)
             clamped_d = max(gcfg.dynamic_d_min, min(gcfg.dynamic_d_max, raw_d))
@@ -420,7 +429,9 @@ class StrategyCore:
             # anchor policy
             self._update_anchor(ref_price, self.delta, ts_close)
         else:
-            if self.anchor_price is None:
+            if self.config.grid.anchor_policy == "ema_band_lower":
+                self._update_anchor(ref_price, Decimal("0"), ts_close)
+            elif self.anchor_price is None:
                 self.anchor_price = ref_price
 
         # regime exit -> activate delayed lots
@@ -440,10 +451,24 @@ class StrategyCore:
                     payload["from"] = str(old)
                 self._event(ts_close, "anchor_init", payload)
             return
+        policy = self.config.grid.anchor_policy
+        if policy == "ema_band_lower":
+            price_for_cap = self.last_close if self.last_close is not None else ref_price
+            target = self._compute_ema_band_lower(price_for_cap)
+            if target is None:
+                target = price_for_cap.quantize(self.config.instrument.tick_size)
+            if self.anchor_price is None:
+                self.anchor_price = target
+                self._event(ts_close, "anchor_init", {"anchor": str(self.anchor_price)})
+                return
+            if not self.ledger.open_lots() and target != self.anchor_price:
+                old = self.anchor_price
+                self.anchor_price = target
+                ev = "anchor_band_up" if target > old else "anchor_band_down"
+                self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
+            return
         if self.anchor_price is None:
             base_px = ref_price
-            if self.config.grid.anchor_init_use_min_ema and self.anchor_ema.value is not None:
-                base_px = min(ref_price, to_decimal(self.anchor_ema.value))
             offset = to_decimal(self.config.grid.anchor_offset_pct)
             k = self.config.grid.anchor_offset_atr_daily
             if k > 0 and self.last_atr and base_px > 0:
@@ -452,7 +477,6 @@ class StrategyCore:
             self.anchor_price = (base_px * (Decimal("1") - offset)).quantize(Decimal("0.1"))
             self._event(ts_close, "anchor_init", {"anchor": str(self.anchor_price)})
             return
-        policy = self.config.grid.anchor_policy
         if policy == "rolling":
             self.anchor_price = ref_price
         elif policy == "down_only":
@@ -470,54 +494,6 @@ class StrategyCore:
         elif policy == "fixed":
             # 部署时定锚后固定不动，槽位复用
             return
-        elif policy == "ema_elastic":
-            # 慢均线弹性锚点：有普通网格持仓锁锚不追高；空仓（或仅剩留底仓 Runner 时）用慢均线温和跟涨/跟跌
-            allow_runner_reanchor = self.config.profit.runner_allow_reanchor_when_only_runners
-            blocking_lots = [
-                lot for lot in self.ledger.open_lots()
-                if not (allow_runner_reanchor and lot.is_runner)
-            ]
-            if not blocking_lots and self.anchor_ema.value is not None:
-                slow = to_decimal(self.anchor_ema.value)
-                up_thresh = to_decimal(self.config.grid.reanchor_up_threshold_delta) * delta
-                down_thresh = to_decimal(self.config.grid.reanchor_down_threshold_delta) * delta
-                up_off = to_decimal(self.config.grid.reanchor_up_offset_pct)
-                dn_off = to_decimal(self.config.grid.anchor_offset_pct)
-                if self.config.grid.reanchor_up_use_min_ref:
-                    eff_slow = slow
-                    fast_n = self.config.grid.flat_fast_reanchor_bars
-                    if (
-                        fast_n > 0
-                        and self._flat_bars_streak >= fast_n
-                        and self.ema_slow.value is not None
-                    ):
-                        eff_slow = max(slow, to_decimal(self.ema_slow.value))
-                    up_ref = min(ref_price, eff_slow)
-                    if self.anchor_macro_ema is not None and self.anchor_macro_ema.value is not None:
-                        macro_cap = to_decimal(self.anchor_macro_ema.value) * (
-                            Decimal("1") + to_decimal(self.config.grid.anchor_macro_band_pct)
-                        )
-                        up_ref = min(up_ref, macro_cap)
-                    cand_up = (up_ref * (Decimal("1") - up_off)).quantize(Decimal("0.1"))
-                    dn_ref = min(ref_price, slow)
-                    cand_dn = (dn_ref * (Decimal("1") - dn_off)).quantize(Decimal("0.1"))
-                    if self.config.grid.reanchor_up_when_flat and cand_up > self.anchor_price + up_thresh:
-                        old = self.anchor_price
-                        self.anchor_price = cand_up
-                        self._event(ts_close, "anchor_ema_up", {"from": str(old), "to": str(self.anchor_price)})
-                    elif self.config.grid.reanchor_down_when_flat and cand_dn < self.anchor_price - down_thresh:
-                        old = self.anchor_price
-                        self.anchor_price = cand_dn
-                        self._event(ts_close, "anchor_ema_down", {"from": str(old), "to": str(self.anchor_price)})
-                else:
-                    if self.config.grid.reanchor_up_when_flat and slow > self.anchor_price + up_thresh:
-                        old = self.anchor_price
-                        self.anchor_price = (slow * (Decimal("1") - up_off)).quantize(Decimal("0.1"))
-                        self._event(ts_close, "anchor_ema_up", {"from": str(old), "to": str(self.anchor_price)})
-                    elif self.config.grid.reanchor_down_when_flat and slow < self.anchor_price - down_thresh:
-                        old = self.anchor_price
-                        self.anchor_price = (slow * (Decimal("1") - dn_off)).quantize(Decimal("0.1"))
-                        self._event(ts_close, "anchor_ema_down", {"from": str(old), "to": str(self.anchor_price)})
         elif policy == "elastic":
             # 弹性有界锚点：有持仓时锚点锁定（槽位复用、不追高）；空仓且偏离超阈值时温和跟随
             allow_runner_reanchor = self.config.profit.runner_allow_reanchor_when_only_runners
@@ -722,8 +698,8 @@ class StrategyCore:
                 delta_pct = delta_entry / fill.price
                 eff_ratio = profit_cfg.profit_spacing_ratio
                 eff_g_min = profit_cfg.g_min
-                if profit_cfg.asymmetric_tp_enabled and self.anchor_ema.value is not None:
-                    if float(fill.price) >= float(self.anchor_ema.value):
+                if profit_cfg.asymmetric_tp_enabled and self.trend_ema.value is not None:
+                    if float(fill.price) >= float(self.trend_ema.value):
                         eff_ratio *= profit_cfg.tp_bull_mult
                     else:
                         eff_ratio *= profit_cfg.tp_bear_mult
@@ -906,7 +882,12 @@ class StrategyCore:
             if self.config.grid.grid_bottom_drawdown is not None and self.config.grid.grid_bottom_drawdown > 0:
                 grid_bottom = self.anchor_price * (Decimal("1") - to_decimal(self.config.grid.grid_bottom_drawdown))
             elif self.delta is not None:
-                grid_bottom = self.anchor_price - self.delta * self.config.grid.max_levels
+                first_gap = (
+                    max(self.delta, self.anchor_price * to_decimal(self.config.grid.first_level_offset_pct))
+                    if self.config.grid.first_level_offset_pct > 0
+                    else self.delta
+                )
+                grid_bottom = self.anchor_price - first_gap - self.delta * max(0, self.config.grid.max_levels - 1)
         daily_atr = to_decimal(float(self.last_atr or 0.0) * math.sqrt(self.bars_per_day))
         prev_state = self.risk_state
         evaluation = self.risk_engine.evaluate(

@@ -2079,7 +2079,8 @@ class APGNautilusStrategy(Strategy):
             },
             "grid": {
                 "anchor": str(self.core.anchor_price) if self.core.anchor_price is not None else None,
-                "slow_ema": self.core.anchor_ema.value,
+                "anchor_band_lower": str(self.core.anchor_band_lower) if self.core.anchor_band_lower is not None else None,
+                "slow_ema": self.core.trend_ema.value,
                 "delta": str(self.core.delta) if self.core.delta is not None else None,
                 "delta_pct": float(self.core.delta / mark) if (self.core.delta and mark > 0) else None,
                 "grid_bottom": str(grid_bottom) if grid_bottom > 0 else None,

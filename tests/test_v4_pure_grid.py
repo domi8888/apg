@@ -76,7 +76,9 @@ def test_asymmetric_tp_bull_wider_than_bear() -> None:
     cfg.profit.tp_bear_mult = 0.75
     cfg.profit.g_min_bear = 0.0012
     core, t_now = _warm_core(cfg, px=45000.0)
-    # anchor_ema is ~45000
+    # trend_ema is ~45000 (independent of anchor_band_emas)
+    assert core.trend_ema.value is not None
+    assert core.trend_ema._period == cfg.grid.trend_ema_bars
     lot_bull = core.on_fill(
         Fill(
             ts=t_now,

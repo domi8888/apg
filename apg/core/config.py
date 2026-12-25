@@ -105,8 +105,6 @@ class GridConfig(BaseModel):
     dynamic_d_max: float = 0.150
     dynamic_d_vol_mult: float = 3.2
     dynamic_d_bear_Bonus: float = 0.020
-    # 空仓连续无持仓超过该指标 K 线根数（>0 启用，如 72=6h）时用 ema_slow 加快跟涨定锚，减少主升浪踏空空转
-    flat_fast_reanchor_bars: int = 0
     # 固定每档数量（BTC）；设置后忽略风险预算公式的 q_notional 定量，只保留总预算约束
     fixed_qty: Decimal | None = None
     w_grid_max: float = 2.0
@@ -114,23 +112,22 @@ class GridConfig(BaseModel):
     # 结构下沿跌幅：设置后 grid_bottom = anchor * (1 - grid_bottom_drawdown)，避免动态 delta 缩小时误触风控
     grid_bottom_drawdown: float | None = None
     max_single_order_notional_frac: float = 0.25
-    anchor_policy: Literal["fill_anchor", "rolling", "down_only", "cycle", "fixed", "elastic", "ema_elastic"] = "fill_anchor"
+    anchor_policy: Literal["fill_anchor", "rolling", "down_only", "cycle", "fixed", "elastic", "ema_band_lower"] = "fill_anchor"
     # 仅 anchor_policy="fixed" 时生效：指定固定锚点价格（Decimal 字符串）；设置后忽略参考价与偏移，重启也强制使用该值
     fixed_anchor_price: Decimal | None = None
-    # ema_elastic 慢均线周期（按指标 K 线根数计，5m 下 576 根 = 48 小时）
-    anchor_ema_bars: int = 576
-    # True 时部署定锚取 min(ref_price, slow_ema)，避免在急涨尖峰处定锚
-    anchor_init_use_min_ema: bool = False
+    # ema_band_lower 锚点下轨均线周期（按分钟计，自动按 indicator_timeframe 折算根数；默认 [60, 120, 240] = 1h/2h/4h）
+    anchor_band_ema_minutes: list[int] = Field(default_factory=lambda: [60, 120, 240])
+    # True 时锚点下轨取 min(*ema_band_emas, bar_close)，保证跌破均线带时首档合法且不破坏权重结构
+    anchor_band_cap_by_price: bool = True
+    # 牛熊过滤慢均线周期（独立于锚点三线，供 dynamic_stress_drawdown_enabled 与 asymmetric_tp_enabled 使用；5m 下 576 根 = 48h）
+    trend_ema_bars: int = 576
+    # 首档相对锚点的最小回踩比例（独立于后续档距 delta；0.0 时首档保持为 anchor - delta）
+    first_level_offset_pct: float = 0.0
     reanchor_up_when_flat: bool = True
     reanchor_up_threshold_delta: float = 1.0
     reanchor_up_offset_pct: float = 0.0
     reanchor_down_when_flat: bool = False
     reanchor_down_threshold_delta: float = 1.0
-    # True 时 ema_elastic 上移取 min(ref_price, slow_ema) 并对偏移后目标价做阈值比较，消除回撤期逆势上移与 5m 重锚抖动
-    reanchor_up_use_min_ref: bool = False
-    # 宏观慢均线防追高上限（>0 时上移锚点不超过 macro_ema * (1 + anchor_macro_band_pct)，指标 K 线根数）
-    anchor_macro_ema_bars: int = 0
-    anchor_macro_band_pct: float = 0.02
     # 部署定锚时相对参考价的下移比例（0 表示锚定在参考价）
     anchor_offset_pct: float = 0.0
     # 按日 ATR 倍数动态下移部署锚点（>0 时覆盖 anchor_offset_pct）
@@ -328,6 +325,13 @@ class APGConfig(BaseModel):
             raise ValueError("grid.k_atr must be > 0")
         if self.grid.fixed_anchor_price is not None and self.grid.fixed_anchor_price <= 0:
             raise ValueError("grid.fixed_anchor_price must be > 0")
+        if self.grid.trend_ema_bars <= 0:
+            raise ValueError("grid.trend_ema_bars must be > 0")
+        if not (0.0 <= self.grid.first_level_offset_pct < 0.2):
+            raise ValueError("grid.first_level_offset_pct must be in [0, 0.2)")
+        if self.grid.anchor_policy == "ema_band_lower":
+            if not self.grid.anchor_band_ema_minutes or any(m <= 0 for m in self.grid.anchor_band_ema_minutes):
+                raise ValueError("grid.anchor_band_ema_minutes must be a non-empty list of positive integers")
         if not (0 < self.fill_rate.c_min <= 1.0 <= self.fill_rate.c_max):
             raise ValueError("fill_rate requires c_min <= 1 <= c_max")
         if self.risk.warning_inventory_utilization > self.risk.high_risk_inventory_utilization:
