@@ -303,3 +303,91 @@ def test_desired_intents_cache_invalidation_on_mutation():
     fourth.clear()
     fifth = s.desired_intents()
     assert fifth and all(i.price < s.last_close for i in fifth)
+
+
+def test_orderbook_buy_totals_dirty_flag():
+    from apg.backtest.replay import _OrderBook
+    from apg.core.strategy import OrderIntent
+    from apg.core.types import OrderKind, Side
+
+    book = _OrderBook(latency_sec=1.0)
+    assert book.open_buy_qty() == Decimal("0")
+    assert book.open_buy_notional() == Decimal("0")
+    o1 = book.place(
+        OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("100"), qty=Decimal("2"), level=1),
+        T0,
+    )
+    assert book.open_buy_qty() == Decimal("2")
+    assert book.open_buy_notional() == Decimal("200")
+    # Partial fill must invalidate cached totals when dirty flag is set
+    o1.filled_qty += Decimal("0.5")
+    book._entries_dirty = True
+    assert book.open_buy_qty() == Decimal("1.5")
+    assert book.open_buy_notional() == Decimal("150")
+    book.cancel(o1.client_order_id)
+    assert book.open_buy_qty() == Decimal("0")
+    assert book.open_buy_notional() == Decimal("0")
+
+
+def test_s_interval_cache_bounds_and_invalidations():
+    from apg.core.grid import calculate_grid
+
+    cfg = _cfg()
+    cfg.grid.cumulative_quantization = True
+    cfg.grid.level_weight_factor = 1.15
+    cfg.grid.level_spacing_growth = 0.1
+    cfg.grid.inventory_decay = True
+    cfg.grid.beta = 6.0
+    cfg.grid.stress_drawdown = 0.09
+    cfg.grid.max_single_order_notional_frac = 0.5
+    cfg.instrument.tick_size = Decimal("0.1")
+    cfg.instrument.step_size = Decimal("0.001")
+    cfg.instrument.min_qty = Decimal("0.001")
+    cfg.instrument.min_notional = Decimal("5")
+
+    s = _prewarmed_strategy(cfg)
+    s._equity = Decimal("6000")
+    first = s.desired_intents()
+    assert first
+    sg = s._entry_cache_s_guard
+    assert sg is not None and sg["valid"] is True
+
+    # Tiny equity perturbation strictly inside S-interval should reuse cached intents
+    iv_before = s._intents_version
+    s._equity = Decimal("6000.0001")
+    second = s.desired_intents()
+    assert second == first
+    assert s._intents_version == iv_before
+
+    # Equity perturbation crossing a quantization or budget boundary must invalidate
+    s._equity = Decimal("6000.01")
+    crossed = s.desired_intents()
+    assert crossed != first
+
+    # Large equity jump outside S-interval must invalidate and recompute
+    s._equity = Decimal("7500")
+    third = s.desired_intents()
+    assert third != first
+
+    # When a level hits max_single_order_notional_frac cap, guard must be disabled
+    cfg_cap = _cfg()
+    cfg_cap.grid.cumulative_quantization = True
+    cfg_cap.grid.level_weight_factor = 1.2
+    cfg_cap.grid.max_single_order_notional_frac = 0.01
+    out_guard: dict = {}
+    calculate_grid(
+        anchor=Decimal("100"),
+        price=Decimal("100"),
+        delta=Decimal("0.5"),
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg_cap.grid,
+        instrument=cfg_cap.instrument,
+        _out_s_guard=out_guard,
+    )
+    assert out_guard.get("valid") is False

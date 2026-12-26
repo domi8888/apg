@@ -33,7 +33,7 @@ from apg.core.types import (
 from apg.core.vip import VipModel
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OrderIntent:
     kind: OrderKind
     side: Side
@@ -92,6 +92,7 @@ class StrategyCore:
 
         self.current_regime: Regime = Regime.RANGE
         self.anchor_price: Decimal | None = None
+        self._last_anchor_down_ts: datetime | None = None
         self.delta: Decimal | None = None
         self.delta_base: Decimal = Decimal("0")
         self.delta_min: Decimal = Decimal("0")
@@ -137,6 +138,20 @@ class StrategyCore:
         self._exit_cache_min_raw_px: Decimal | None = None
         self._exit_cache_next_age_ts: datetime | None = None
         self._exit_cache_intents: list[OrderIntent] = []
+        self._last_entry_intents: list[OrderIntent] = []
+        self._last_exit_intents: list[OrderIntent] = []
+        # 实例级按值校验的 Decimal 常量缓存（兼容外部动态改 config）
+        self._wgm_f: float | None = None
+        self._wgm_d: Decimal = Decimal("0")
+        self._gbdd_f: float | None = None
+        self._gbdd_d: Decimal = Decimal("0")
+        self._foff_f: float | None = None
+        self._foff_d: Decimal = Decimal("0")
+        self._daily_atr_key: tuple[float | None, int] | None = None
+        self._daily_atr_d: Decimal = Decimal("0")
+        self._entry_cache_sizing_eq: Decimal | None = None
+        self._entry_cache_inv_util: float | None = None
+        self._entry_cache_s_guard: dict | None = None
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -349,6 +364,7 @@ class StrategyCore:
                 return
 
             # fill-rate controller
+            prev_ff = self.fill_rate.factor
             inv_util = self._inventory_utilization(ref_price)
             profit_cfg = self.config.profit
             floor_rate = self.config.fill_rate.min_profit_floor_rate
@@ -399,18 +415,21 @@ class StrategyCore:
                 else 1.0
             )
 
-            target_delta, delta_base, delta_min, delta_max = compute_delta(
-                atr=atr_val,
-                price=ref_float,
-                fill_factor=factor,
-                regime_factor=self.regime_engine.spacing_factor(regime),
-                avg_spread=avg_spread,
-                sigma_long=sigma_long,
-                config=self.config.grid,
-                instrument=self.config.instrument,
-                inv_factor=inv_spacing_factor,
-                weekend_factor=wk_factor,
-            )
+            if factor == prev_ff and inv_spacing_factor == 1.0 and wk_factor == 1.0:
+                target_delta = delta
+            else:
+                target_delta, delta_base, delta_min, delta_max = compute_delta(
+                    atr=atr_val,
+                    price=ref_float,
+                    fill_factor=factor,
+                    regime_factor=self.regime_engine.spacing_factor(regime),
+                    avg_spread=avg_spread,
+                    sigma_long=sigma_long,
+                    config=self.config.grid,
+                    instrument=self.config.instrument,
+                    inv_factor=inv_spacing_factor,
+                    weekend_factor=wk_factor,
+                )
             self.delta_base, self.delta_min, self.delta_max = delta_base, delta_min, delta_max
             if grid_cfg.adaptive_unified_enabled:
                 if self.delta is None:
@@ -465,19 +484,49 @@ class StrategyCore:
             return
         policy = self.config.grid.anchor_policy
         if policy == "ema_band_lower":
+            gcfg = self.config.grid
             price_for_cap = self.last_close if self.last_close is not None else ref_price
             target = self._compute_ema_band_lower(price_for_cap)
             if target is None:
                 target = price_for_cap.quantize(self.config.instrument.tick_size)
             if self.anchor_price is None:
                 self.anchor_price = target
+                self._last_anchor_down_ts = None
                 self._event(ts_close, "anchor_init", {"anchor": str(self.anchor_price)})
                 return
-            if not self.ledger.open_lots() and target != self.anchor_price:
-                old = self.anchor_price
-                self.anchor_price = target
-                ev = "anchor_band_up" if target > old else "anchor_band_down"
-                self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
+            open_lots = self.ledger.open_lots()
+            if not open_lots:
+                self._last_anchor_down_ts = None
+                if target != self.anchor_price:
+                    old = self.anchor_price
+                    self.anchor_price = target
+                    ev = "anchor_band_up" if target > old else "anchor_band_down"
+                    self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
+                return
+            if gcfg.anchor_unlock_when_only_runners and all(lot.is_runner for lot in open_lots):
+                self._last_anchor_down_ts = None
+                if target != self.anchor_price:
+                    old = self.anchor_price
+                    self.anchor_price = target
+                    ev = "anchor_band_up_runner_only" if target > old else "anchor_band_down_runner_only"
+                    self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
+                return
+            if gcfg.anchor_down_while_holding and target < self.anchor_price:
+                drop_needed = Decimal("0")
+                if gcfg.anchor_down_step_pct > 0:
+                    drop_needed = max(drop_needed, self.anchor_price * to_decimal(gcfg.anchor_down_step_pct))
+                if gcfg.anchor_down_step_delta > 0 and delta > 0:
+                    drop_needed = max(drop_needed, to_decimal(gcfg.anchor_down_step_delta) * delta)
+                cooldown_ok = (
+                    gcfg.anchor_down_cooldown_minutes <= 0
+                    or self._last_anchor_down_ts is None
+                    or (ts_close - self._last_anchor_down_ts) >= timedelta(minutes=gcfg.anchor_down_cooldown_minutes)
+                )
+                if cooldown_ok and (self.anchor_price - target) >= drop_needed:
+                    old = self.anchor_price
+                    self.anchor_price = target
+                    self._last_anchor_down_ts = ts_close
+                    self._event(ts_close, "anchor_band_down_holding", {"from": str(old), "to": str(self.anchor_price)})
             return
         if self.anchor_price is None:
             base_px = ref_price
@@ -538,10 +587,17 @@ class StrategyCore:
                 self.anchor_price = ref_price
                 self._event(ts_close, "anchor_up_flat", {"from": str(old), "to": str(ref_price)})
 
+    def _w_grid_max_dec(self) -> Decimal:
+        wgm = self.config.grid.w_grid_max
+        if wgm != self._wgm_f:
+            self._wgm_f = wgm
+            self._wgm_d = to_decimal(wgm)
+        return self._wgm_d
+
     def _inventory_utilization(self, price: Decimal) -> float:
         if price <= 0:
             return 0.0
-        q_max = self._equity * to_decimal(self.config.grid.w_grid_max) / price
+        q_max = self._equity * self._w_grid_max_dec() / price
         if q_max <= 0:
             return 0.0
         return float(self.ledger.open_lots_qty / q_max)
@@ -659,17 +715,28 @@ class StrategyCore:
                 self._rearm_allowance = None
             self._event(ts, "rearm_resume", {"price": price, "extreme": ext})
 
-    def on_price(self, ts: datetime, price: float, high: float | None = None, low: float | None = None) -> None:
+    def on_price(
+        self,
+        ts: datetime,
+        price: float,
+        high: float | None = None,
+        low: float | None = None,
+        *,
+        _price_dec: Decimal | None = None,
+    ) -> None:
         """Called at each execution bar close (1m) and on live quote updates."""
         self._last_eval_ts = ts
-        price_dec = to_decimal(price)
+        price_dec = _price_dec if _price_dec is not None else to_decimal(price)
         self.last_close = price_dec
         self._update_fast_move_guard(ts, price, high, low)
-        if not self.ledger.open_lots():
+        open_ids = self.ledger._open_ids
+        if not open_ids:
             return
-        atr_dec = to_decimal(float(self.last_atr or 0.0))
+        lots = self.ledger.lots
+        atr_dec: Decimal | None = None
         sd = self.config.sell_delay
-        for lot in self.ledger.open_lots():
+        for lot_id in list(open_ids):
+            lot = lots[lot_id]
             if lot.tp_state is TPState.UNQUALIFIED:
                 if price_dec >= lot.target_price:
                     if sd.enabled and self.current_regime is Regime.UP_TREND and self._fast_rise():
@@ -684,6 +751,8 @@ class StrategyCore:
                     else:
                         self._activate_lot(lot, ts, reason="target_reached", price=price_dec)
             elif lot.tp_state is TPState.WAIT_PULLBACK:
+                if atr_dec is None:
+                    atr_dec = to_decimal(float(self.last_atr or 0.0))
                 if lot.high_water is None or price_dec > lot.high_water:
                     lot.high_water = price_dec
                 if price_dec < lot.target_price:
@@ -894,17 +963,29 @@ class StrategyCore:
         self._open_buy_notional = account.open_buy_notional
 
         grid_bottom = Decimal("0")
+        gcfg = self.config.grid
         if self.anchor_price is not None:
-            if self.config.grid.grid_bottom_drawdown is not None and self.config.grid.grid_bottom_drawdown > 0:
-                grid_bottom = self.anchor_price * (Decimal("1") - to_decimal(self.config.grid.grid_bottom_drawdown))
+            gbdd = gcfg.grid_bottom_drawdown
+            if gbdd is not None and gbdd > 0:
+                if gbdd != self._gbdd_f:
+                    self._gbdd_f = gbdd
+                    self._gbdd_d = to_decimal(gbdd)
+                grid_bottom = self.anchor_price * (Decimal("1") - self._gbdd_d)
             elif self.delta is not None:
-                first_gap = (
-                    max(self.delta, self.anchor_price * to_decimal(self.config.grid.first_level_offset_pct))
-                    if self.config.grid.first_level_offset_pct > 0
-                    else self.delta
-                )
-                grid_bottom = self.anchor_price - first_gap - self.delta * max(0, self.config.grid.max_levels - 1)
-        daily_atr = to_decimal(float(self.last_atr or 0.0) * math.sqrt(self.bars_per_day))
+                foff = gcfg.first_level_offset_pct
+                if foff > 0:
+                    if foff != self._foff_f:
+                        self._foff_f = foff
+                        self._foff_d = to_decimal(foff)
+                    first_gap = max(self.delta, self.anchor_price * self._foff_d)
+                else:
+                    first_gap = self.delta
+                grid_bottom = self.anchor_price - first_gap - self.delta * max(0, gcfg.max_levels - 1)
+        da_key = (self.last_atr, self._tf_minutes)
+        if da_key != self._daily_atr_key:
+            self._daily_atr_key = da_key
+            self._daily_atr_d = to_decimal(float(self.last_atr or 0.0) * math.sqrt(self.bars_per_day))
+        daily_atr = self._daily_atr_d
         prev_state = self.risk_state
         evaluation = self.risk_engine.evaluate(
             RiskInputs(
@@ -959,7 +1040,7 @@ class StrategyCore:
             if gcfg.post_only_use_market_price and self.last_close is not None and self.last_close > 0:
                 eff_ceiling = min(self.last_ref_price, self.last_close)
 
-            entry_key = (
+            struct_entry_key = (
                 self.warmup_ready,
                 self.anchor_price,
                 self.delta,
@@ -973,8 +1054,6 @@ class StrategyCore:
                 self._rearm_allowance,
                 self.ledger._version,
                 self.ledger._open_qty,
-                sizing_eq,
-                inv_util,
                 gcfg.post_only_use_market_price,
                 gcfg.w_grid_max,
                 gcfg.level_weight_factor,
@@ -983,7 +1062,13 @@ class StrategyCore:
                 gcfg.first_level_offset_pct,
                 gcfg.grid_bottom_drawdown,
                 gcfg.inventory_decay,
+                gcfg.beta,
                 gcfg.budget_uses_realized_equity,
+                gcfg.max_single_order_notional_frac,
+                gcfg.cumulative_quantization,
+                gcfg.min_order_notional_floor,
+                gcfg.near_field_levels,
+                gcfg.near_field_weight_mult,
                 ecfg.max_active_entries,
                 ecfg.entry_min_gap_pct,
                 ecfg.entry_near_count,
@@ -991,11 +1076,41 @@ class StrategyCore:
                 pcfg.runner_ignore_in_dedup,
             )
             max_below, min_above = self._entry_cache_bounds
-            entry_hit = (
-                entry_key == self._entry_cache_key
+            entry_hit = False
+            if (
+                struct_entry_key == self._entry_cache_key
                 and (max_below is None or eff_ceiling > max_below)
                 and (min_above is None or eff_ceiling <= min_above)
-            )
+            ):
+                if sizing_eq == self._entry_cache_sizing_eq and inv_util == self._entry_cache_inv_util:
+                    entry_hit = True
+                elif not ecfg.skew_enabled and self._entry_cache_s_guard and self._entry_cache_s_guard.get("valid"):
+                    sg = self._entry_cache_s_guard
+                    budget_new = sizing_eq * self._w_grid_max_dec()
+                    if gcfg.inventory_decay and inv_util > 0.0:
+                        inv_c = 1.0 if inv_util > 1.0 else inv_util
+                        inv_fac_f = max(0.0, 1.0 - inv_c ** gcfg.beta)
+                    else:
+                        inv_fac_f = 1.0
+                    buy_scale_f = (
+                        inv_fac_f
+                        * max(0.0, self.regime_engine.buy_factor(self.current_regime))
+                        * max(0.0, buy_factor)
+                    )
+                    budget_new_f = float(budget_new)
+                    s_new = budget_new_f * buy_scale_f / sg["w_norm"]
+                    m_new = budget_new_f * float(gcfg.max_single_order_notional_frac)
+                    if (
+                        sg["s_lo"] < s_new < sg["s_hi"]
+                        and sg["w_max"] * s_new < m_new * (1.0 - 1e-7)
+                    ):
+                        rem_new = max(Decimal("0"), budget_new - sg["pos_notional"])
+                        if (
+                            rem_new > 0
+                            and rem_new >= sg["used"]
+                            and (sg["break_total"] is None or rem_new < sg["break_total"])
+                        ):
+                            entry_hit = True
             if entry_hit:
                 entry_intents = self._entry_cache_intents
             else:
@@ -1004,6 +1119,7 @@ class StrategyCore:
                     self._entry_slots.clear()
                     entry_intents = []
                     self._entry_cache_bounds[:] = [None, None]
+                    self._entry_cache_s_guard = None
                 else:
                     open_lots = self.ledger.open_lots()
                     occupied = {lot.level for lot in open_lots if lot.level is not None}
@@ -1018,6 +1134,7 @@ class StrategyCore:
                         else None
                     )
                     bounds: list[Decimal | None] = [None, None]
+                    s_guard: dict = {}
                     grid = calculate_grid(
                         anchor=self.anchor_price,
                         price=self.last_ref_price,
@@ -1039,6 +1156,7 @@ class StrategyCore:
                         position_cost=pos_cost,
                         _cache=self._grid_cache,
                         _out_bounds=bounds,
+                        _out_s_guard=s_guard if not ecfg.skew_enabled else None,
                     )
                     all_levels = sorted(grid.levels, key=lambda l: l.level)
                     eff_max_entries = ecfg.max_active_entries
@@ -1069,7 +1187,10 @@ class StrategyCore:
                         for lvl in entry_levels
                     ]
                     self._entry_cache_bounds[:] = bounds
-                self._entry_cache_key = entry_key
+                    self._entry_cache_s_guard = s_guard if s_guard.get("valid") else None
+                self._entry_cache_key = struct_entry_key
+                self._entry_cache_sizing_eq = sizing_eq
+                self._entry_cache_inv_util = inv_util
                 self._entry_cache_intents = entry_intents
         else:
             entry_key = ("inactive", self.risk_state, self.last_ref_price)
@@ -1091,7 +1212,9 @@ class StrategyCore:
                 self._exit_cache_min_raw_px = None
                 self._exit_cache_next_age_ts = None
                 self._exit_cache_intents = []
-            if recomputed:
+            if recomputed and (entry_intents != self._last_entry_intents or self._last_exit_intents):
+                self._last_entry_intents = entry_intents
+                self._last_exit_intents = []
                 self._intents_version += 1
             return list(entry_intents)
 
@@ -1144,7 +1267,9 @@ class StrategyCore:
                 )
             )
             if exit_hit:
-                if recomputed:
+                if recomputed and (entry_intents != self._last_entry_intents or self._exit_cache_intents != self._last_exit_intents):
+                    self._last_entry_intents = entry_intents
+                    self._last_exit_intents = self._exit_cache_intents
                     self._intents_version += 1
                 return entry_intents + self._exit_cache_intents
 
@@ -1265,7 +1390,9 @@ class StrategyCore:
             self._exit_cache_key = None
             self._exit_cache_intents = []
 
-        if recomputed:
+        if recomputed and (entry_intents != self._last_entry_intents or exit_intents != self._last_exit_intents):
+            self._last_entry_intents = entry_intents
+            self._last_exit_intents = exit_intents
             self._intents_version += 1
         return entry_intents + exit_intents
 

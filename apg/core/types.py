@@ -51,7 +51,7 @@ class RiskState(str, Enum):
     EMERGENCY = "EMERGENCY"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Bar:
     """OHLCV bar. Timestamps are UTC; ts is the bar open time."""
 
@@ -67,7 +67,7 @@ class Bar:
         return int(self.ts.timestamp() * 1000)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Fill:
     ts: datetime
     client_order_id: str

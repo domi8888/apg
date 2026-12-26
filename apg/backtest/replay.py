@@ -57,7 +57,7 @@ class BacktestConfig:
     enforce_modify_cooldown: bool = True
 
 
-@dataclass
+@dataclass(slots=True)
 class SimOrder:
     client_order_id: str
     kind: OrderKind
@@ -78,7 +78,7 @@ class SimOrder:
         return self.qty - self.filled_qty
 
 
-@dataclass
+@dataclass(slots=True)
 class EquitySnapshot:
     ts: datetime
     close: Decimal
@@ -222,6 +222,9 @@ class _OrderBook:
         self.orders: dict[str, SimOrder] = {}
         self._entries: dict[str, SimOrder] = {}
         self._exits: dict[str, SimOrder] = {}
+        self._entries_dirty: bool = True
+        self._cached_buy_qty: Decimal = Decimal("0")
+        self._cached_buy_notional: Decimal = Decimal("0")
         self.latency = timedelta(seconds=latency_sec)
         self.seq = 0
         self.last_entry_mod_ts: dict[int, datetime] = {}
@@ -249,6 +252,7 @@ class _OrderBook:
         self.orders[order.client_order_id] = order
         if intent.kind is OrderKind.ENTRY:
             self._entries[order.client_order_id] = order
+            self._entries_dirty = True
         else:
             self._exits[order.client_order_id] = order
         return order
@@ -258,8 +262,20 @@ class _OrderBook:
         if order is not None:
             if order.kind is OrderKind.ENTRY:
                 self._entries.pop(order_id, None)
+                self._entries_dirty = True
             else:
                 self._exits.pop(order_id, None)
+
+    def _refresh_buy_totals(self) -> None:
+        qty = Decimal("0")
+        notional = Decimal("0")
+        for o in self._entries.values():
+            rem = o.qty - o.filled_qty
+            qty += rem
+            notional += rem * o.price
+        self._cached_buy_qty = qty
+        self._cached_buy_notional = notional
+        self._entries_dirty = False
 
     def entry_orders(self) -> list[SimOrder]:
         return list(self._entries.values())
@@ -268,16 +284,14 @@ class _OrderBook:
         return list(self._exits.values())
 
     def open_buy_qty(self) -> Decimal:
-        total = Decimal("0")
-        for o in self._entries.values():
-            total += o.remaining
-        return total
+        if self._entries_dirty:
+            self._refresh_buy_totals()
+        return self._cached_buy_qty
 
     def open_buy_notional(self) -> Decimal:
-        total = Decimal("0")
-        for o in self._entries.values():
-            total += o.remaining * o.price
-        return total
+        if self._entries_dirty:
+            self._refresh_buy_totals()
+        return self._cached_buy_notional
 
 
 def _fill_slice(order: SimOrder, step: Decimal, fraction: float) -> Decimal:
@@ -295,26 +309,35 @@ def _make_account(
     close: Decimal,
     book: _OrderBook,
     funding_paid: Decimal = Decimal("0"),
+    _cache: list | None = None,
 ) -> AccountState:
-    qty = Decimal("0")
-    cost = Decimal("0")
-    fee_sum = Decimal("0")
-    for lot_id in ledger._open_ids:
-        lot = ledger.lots[lot_id]
-        qty += lot.remaining_qty
-        cost += lot.remaining_qty * lot.entry_price
-        fee_sum += lot.entry_fee
-    avg = (cost / qty) if qty > 0 else Decimal("0")
+    lv = ledger._version
+    if _cache is not None and _cache[0] == lv:
+        qty, cost, fee_sum, avg, liq = _cache[1]
+    else:
+        qty = Decimal("0")
+        cost = Decimal("0")
+        fee_sum = Decimal("0")
+        lots = ledger.lots
+        for lot_id in ledger._open_ids:
+            lot = lots[lot_id]
+            qty += lot.remaining_qty
+            cost += lot.remaining_qty * lot.entry_price
+            fee_sum += lot.entry_fee
+        avg = (cost / qty) if qty > 0 else Decimal("0")
+        liq = (
+            isolated_long_liquidation_price(avg, config.instrument.leverage, config.instrument.maintenance_margin_rate)
+            if qty > 0
+            else None
+        )
+        if _cache is not None:
+            _cache[0] = lv
+            _cache[1] = (qty, cost, fee_sum, avg, liq)
     unrealized = (qty * close - cost - fee_sum) if qty > 0 else Decimal("0")
     equity = config.initial_equity + ledger._realized + unrealized - funding_paid
     leverage = Decimal(config.instrument.leverage)
     notional = qty * close
     available = max(Decimal("0"), equity - notional / leverage)
-    liq = (
-        isolated_long_liquidation_price(avg, config.instrument.leverage, config.instrument.maintenance_margin_rate)
-        if qty > 0
-        else None
-    )
     return AccountState(
         equity=equity,
         available_margin=available,
@@ -383,6 +406,7 @@ def run_backtest(
     last_synced_delta: Decimal | None = None
     last_sync_deferred = False
     gap_fill_at_limit = bt.gap_fill_at_limit
+    acct_cache: list = [-1, None]
 
     def emit_fill(
         ts: datetime,
@@ -445,6 +469,8 @@ def run_backtest(
             )
         strategy.on_fill(fill)
         order.filled_qty += qty
+        if order.kind is OrderKind.ENTRY:
+            book._entries_dirty = True
         if order.remaining <= 0:
             book.cancel(order.client_order_id)
 
@@ -465,6 +491,7 @@ def run_backtest(
                 strategy._last_delta_update_ts = None
                 if strategy.last_ref_price is not None:
                     strategy.anchor_price = None
+                    strategy._last_anchor_down_ts = None
                     strategy._update_anchor(
                         strategy.last_ref_price,
                         strategy.delta if strategy.delta is not None else Decimal("0"),
@@ -641,10 +668,10 @@ def run_backtest(
             strategy.on_indicator_bar(completed, ts_close=completed_close)
 
         # ---- 3. execution price update (sell-delay state machine)
-        strategy.on_price(bar_close, bar.close, high=bar.high, low=bar.low)
+        strategy.on_price(bar_close, bar.close, high=bar.high, low=bar.low, _price_dec=c)
 
         # ---- 4. account / risk / intents
-        account = _make_account(ledger, config, c, book, result.funding_paid)
+        account = _make_account(ledger, config, c, book, result.funding_paid, _cache=acct_cache)
         strategy.evaluate_risk(account, reconcile_ok=True, data_ok=True, ts=bar_close)
         intents = strategy.desired_intents()
         cur_iv = strategy._intents_version

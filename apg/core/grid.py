@@ -14,7 +14,7 @@ def _clamp(value: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
     return max(lo, min(hi, value))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GridLevel:
     level: int
     price: Decimal
@@ -112,6 +112,7 @@ def calculate_grid(
     position_cost: Decimal | None = None,
     _cache: dict | None = None,
     _out_bounds: list[Decimal | None] | None = None,
+    _out_s_guard: dict | None = None,
 ) -> GridResult:
     """Build buy ladder Bid_i = anchor - i*delta with risk-budget sizing.
 
@@ -212,10 +213,14 @@ def calculate_grid(
     if remaining_budget <= 0:
         if _out_bounds is not None:
             _out_bounds[:] = [None, None]
+        if _out_s_guard is not None:
+            _out_s_guard["valid"] = False
         return result
     if not use_weighted and (qty < instrument.min_qty or qty * price < instrument.min_notional):
         if _out_bounds is not None:
             _out_bounds[:] = [None, None]
+        if _out_s_guard is not None:
+            _out_s_guard["valid"] = False
         return result
 
     eff_ceiling = price
@@ -236,6 +241,17 @@ def calculate_grid(
     min_not_floor = config.min_order_notional_floor
 
     level_notionals_f: list[float] = []
+    track_guard = _out_s_guard is not None and use_weighted
+    any_capped = False
+    any_floored = False
+    s_guard_ok = track_guard
+    s_lo = 0.0
+    s_hi = float("inf")
+    s_eps = 1e-7
+    cum_c = 0.0
+    w_norm = 1.0
+    w_max = 0.0
+    raw_weights: list[float] | None = None
     if use_weighted:
         r_f = float(eff_sizing_delta / price)
         d_f = float(eff_d)
@@ -251,7 +267,6 @@ def calculate_grid(
         if frac_last <= 0.0:
             frac_last = 1.0
         w_key = (config.max_levels, config.level_weight_factor, config.near_field_levels, config.near_field_weight_mult)
-        raw_weights = None
         if _cache is not None:
             raw_weights = _cache.get("_raw_weights") if _cache.get("_raw_weights_key") == w_key else None
         if raw_weights is None:
@@ -273,7 +288,7 @@ def calculate_grid(
         scale_over_norm = budget_f * buy_scale_f / w_norm
         for w in raw_weights:
             b_lv = w * scale_over_norm
-            level_notionals_f.append(b_lv if b_lv < max_single_notional_f else max_single_notional_f)
+            level_notionals_f.append(max_single_notional_f if b_lv >= max_single_notional_f else b_lv)
 
     cum_raw_steps_f = 0.5 if cum_quant else 0.0
     prev_q_steps = 0
@@ -333,11 +348,20 @@ def calculate_grid(
                 _cache["_ladder"] = ladder
 
         broke_budget = False
+        break_total: Decimal | None = None
         for level, bid, cur_step, bid_f, cur_step_f in ladder:
             if use_weighted:
+                if s_guard_ok and not broke_budget and raw_weights is not None:
+                    w_lv = raw_weights[level - 1]
+                    if w_lv * scale_over_norm >= max_single_notional_f:
+                        any_capped = True
+                    if w_lv > w_max:
+                        w_max = w_lv
                 notional_lv_f = level_notionals_f[level - 1]
                 if notional_lv_f <= 0.0 or bid_f <= 0.0:
                     lvl_qty = Decimal("0")
+                    if s_guard_ok and not broke_budget:
+                        s_guard_ok = False
                 else:
                     q_raw_steps = (notional_lv_f / bid_f) / step_f
                     if cum_quant:
@@ -346,14 +370,39 @@ def calculate_grid(
                         diff_steps = new_q_steps - prev_q_steps
                         prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
+                        if s_guard_ok and not broke_budget and raw_weights is not None:
+                            c_lv = (raw_weights[level - 1] / bid_f) / step_f
+                            cum_c += c_lv
+                            if cum_c > 0.0:
+                                lo_i = (new_q_steps - 0.5 - 1e-12 + s_eps) / cum_c
+                                hi_i = (new_q_steps + 0.5 - 1e-12 - s_eps) / cum_c
+                                if lo_i > s_lo:
+                                    s_lo = lo_i
+                                if hi_i < s_hi:
+                                    s_hi = hi_i
+                            else:
+                                s_guard_ok = False
                     else:
                         q_steps = int(math.floor(q_raw_steps + 1e-12))
                         lvl_qty = Decimal(q_steps) * step
+                        if s_guard_ok and not broke_budget and raw_weights is not None:
+                            c_lv = (raw_weights[level - 1] / bid_f) / step_f
+                            if c_lv > 0.0:
+                                lo_i = (q_steps - 1e-12 + s_eps) / c_lv
+                                hi_i = (q_steps + 1.0 - 1e-12 - s_eps) / c_lv
+                                if lo_i > s_lo:
+                                    s_lo = lo_i
+                                if hi_i < s_hi:
+                                    s_hi = hi_i
+                            else:
+                                s_guard_ok = False
                         if (
                             min_not_floor
                             and q_raw_steps > 0.0
                             and (lvl_qty < min_qty or lvl_qty * bid < min_notional)
                         ):
+                            if not broke_budget:
+                                any_floored = True
                             min_for_not = quantize_up(min_notional / bid, step)
                             floor_q = max(min_qty, min_for_not)
                             if floor_q * bid <= max_single_notional:
@@ -385,6 +434,8 @@ def calculate_grid(
             order_notional = lvl_qty * bid
             if used + order_notional > remaining_budget:
                 if track_bounds:
+                    if not broke_budget:
+                        break_total = used + order_notional
                     broke_budget = True
                     continue
                 break
@@ -412,6 +463,7 @@ def calculate_grid(
                     if prev_bid >= eff_ceiling and prev_bid > 0 and (min_bid_floor <= 0 or prev_bid >= min_bid_floor):
                         min_above = prev_bid
         broke_budget = False
+        break_total = None
         for level in range(start_level, config.max_levels + 1):
             raw_price = anchor - first_gap - delta * (level - 1)
             bid = quantize_down(raw_price, tick)
@@ -420,10 +472,18 @@ def calculate_grid(
             if min_bid_floor > 0 and bid < min_bid_floor:
                 break
             if use_weighted:
+                if s_guard_ok and not broke_budget and raw_weights is not None:
+                    w_lv = raw_weights[level - 1]
+                    if w_lv * scale_over_norm >= max_single_notional_f:
+                        any_capped = True
+                    if w_lv > w_max:
+                        w_max = w_lv
                 notional_lv_f = level_notionals_f[level - 1]
                 bid_f = float(bid)
                 if notional_lv_f <= 0.0 or bid_f <= 0.0:
                     lvl_qty = Decimal("0")
+                    if s_guard_ok and not broke_budget:
+                        s_guard_ok = False
                 else:
                     q_raw_steps = (notional_lv_f / bid_f) / step_f
                     if cum_quant:
@@ -432,14 +492,39 @@ def calculate_grid(
                         diff_steps = new_q_steps - prev_q_steps
                         prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
+                        if s_guard_ok and not broke_budget and raw_weights is not None:
+                            c_lv = (raw_weights[level - 1] / bid_f) / step_f
+                            cum_c += c_lv
+                            if cum_c > 0.0:
+                                lo_i = (new_q_steps - 0.5 - 1e-12 + s_eps) / cum_c
+                                hi_i = (new_q_steps + 0.5 - 1e-12 - s_eps) / cum_c
+                                if lo_i > s_lo:
+                                    s_lo = lo_i
+                                if hi_i < s_hi:
+                                    s_hi = hi_i
+                            else:
+                                s_guard_ok = False
                     else:
                         q_steps = int(math.floor(q_raw_steps + 1e-12))
                         lvl_qty = Decimal(q_steps) * step
+                        if s_guard_ok and not broke_budget and raw_weights is not None:
+                            c_lv = (raw_weights[level - 1] / bid_f) / step_f
+                            if c_lv > 0.0:
+                                lo_i = (q_steps - 1e-12 + s_eps) / c_lv
+                                hi_i = (q_steps + 1.0 - 1e-12 - s_eps) / c_lv
+                                if lo_i > s_lo:
+                                    s_lo = lo_i
+                                if hi_i < s_hi:
+                                    s_hi = hi_i
+                            else:
+                                s_guard_ok = False
                         if (
                             min_not_floor
                             and q_raw_steps > 0.0
                             and (lvl_qty < min_qty or lvl_qty * bid < min_notional)
                         ):
+                            if not broke_budget:
+                                any_floored = True
                             min_for_not = quantize_up(min_notional / bid, step)
                             floor_q = max(min_qty, min_for_not)
                             if floor_q * bid <= max_single_notional:
@@ -471,6 +556,8 @@ def calculate_grid(
             order_notional = lvl_qty * bid
             if used + order_notional > remaining_budget:
                 if track_bounds:
+                    if not broke_budget:
+                        break_total = used + order_notional
                     broke_budget = True
                     continue
                 break
@@ -479,4 +566,16 @@ def calculate_grid(
 
     if track_bounds:
         _out_bounds[:] = [max_below, min_above]
+    if _out_s_guard is not None:
+        if track_guard and s_guard_ok and not any_capped and not any_floored and s_lo < s_hi:
+            _out_s_guard["valid"] = True
+            _out_s_guard["s_lo"] = s_lo
+            _out_s_guard["s_hi"] = s_hi
+            _out_s_guard["w_norm"] = w_norm
+            _out_s_guard["w_max"] = w_max
+            _out_s_guard["used"] = used
+            _out_s_guard["break_total"] = break_total
+            _out_s_guard["pos_notional"] = position_notional
+        else:
+            _out_s_guard["valid"] = False
     return result

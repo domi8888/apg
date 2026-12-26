@@ -9,7 +9,7 @@ from apg.core.config import GridConfig, InstrumentConfig, RiskConfig
 from apg.core.types import RiskState, to_decimal
 
 
-@dataclass
+@dataclass(slots=True)
 class AccountState:
     equity: Decimal
     available_margin: Decimal
@@ -22,7 +22,7 @@ class AccountState:
     initial_equity: Decimal = Decimal("0")
 
 
-@dataclass
+@dataclass(slots=True)
 class RiskInputs:
     account: AccountState
     close_price: Decimal
@@ -36,7 +36,7 @@ class RiskInputs:
     atr_ratio: float | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class RiskEvaluation:
     state: RiskState
     reasons: list[str] = field(default_factory=list)
@@ -67,6 +67,10 @@ class RiskEngine:
         self.grid = grid_config
         self.instrument = instrument
         self.last: RiskEvaluation | None = None
+        self._w_grid_max_f: float | None = None
+        self._w_grid_max_d: Decimal = Decimal("0")
+        self._liq_buf_f: float | None = None
+        self._liq_buf_d: Decimal = Decimal("0")
 
     def evaluate(self, inputs: RiskInputs) -> RiskEvaluation:
         acc = inputs.account
@@ -75,8 +79,12 @@ class RiskEngine:
         leverage = self.instrument.leverage
         mmr = self.instrument.maintenance_margin_rate
 
+        wgm = self.grid.w_grid_max
+        if wgm != self._w_grid_max_f:
+            self._w_grid_max_f = wgm
+            self._w_grid_max_d = to_decimal(wgm)
         q_grid_max = (
-            equity * to_decimal(self.grid.w_grid_max) / mark if mark > 0 and equity > 0 else Decimal("0")
+            equity * self._w_grid_max_d / mark if mark > 0 and equity > 0 else Decimal("0")
         )
         utilization = float(acc.position_qty / q_grid_max) if q_grid_max > 0 else 0.0
         margin_ratio = float(acc.available_margin / equity) if equity > 0 else 0.0
@@ -93,8 +101,12 @@ class RiskEngine:
                 acc.position_qty * acc.avg_entry_price + acc.open_buy_notional
             ) / total_qty
             full_fill_liq = isolated_long_liquidation_price(avg_full, leverage, mmr)
+            lb = self.risk.full_fill_liq_buffer_atr
+            if lb != self._liq_buf_f:
+                self._liq_buf_f = lb
+                self._liq_buf_d = to_decimal(lb)
             full_fill_ok = full_fill_liq < (
-                inputs.grid_bottom - inputs.daily_atr * to_decimal(self.risk.full_fill_liq_buffer_atr)
+                inputs.grid_bottom - inputs.daily_atr * self._liq_buf_d
             )
 
         vol_pct = inputs.vol_percentile
