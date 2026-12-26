@@ -283,29 +283,139 @@ def test_ema_band_lower_v_bounce_uses_middle_2h_ema_and_maps_timeframes():
     assert abs(float(core.anchor_price) - e2h) <= 0.1
 
 
-def test_ema_band_lower_stays_strictly_locked_with_only_runners_open():
+def test_ema_band_lower_runner_only_reanchor_follows_config():
+    # When runner_allow_reanchor_when_only_runners=False, anchor stays locked even with only runner(s) open
+    cfg_lock = make_test_config()
+    cfg_lock.grid.anchor_policy = "ema_band_lower"
+    cfg_lock.profit.runner_enabled = True
+    cfg_lock.profit.runner_min_drop_pct = 0.01
+    cfg_lock.profit.runner_level_mod = 1
+    cfg_lock.profit.runner_max_budget_frac = 0.25
+    cfg_lock.profit.runner_allow_reanchor_when_only_runners = False
+    core_lock = StrategyCore(cfg_lock)
+    ts = T0
+    for _ in range(30):
+        core_lock.on_indicator_bar(Bar(ts=ts, open=45000, high=45100, low=44900, close=45000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    core_lock.anchor_price = Decimal("45000.0")
+    lot_only = core_lock.on_fill(
+        Fill(ts=ts, client_order_id="RL1", side=Side.BUY, price=Decimal("43200"), qty=Decimal("0.010"),
+             kind=OrderKind.ENTRY, level=1, entry_spacing=Decimal("200"), order_id="RL1")
+    )
+    assert lot_only is not None and lot_only.is_runner
+    for _ in range(25):
+        core_lock.on_indicator_bar(Bar(ts=ts, open=47000, high=47100, low=46900, close=47000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core_lock.anchor_price == Decimal("45000.0")
+
+    # When runner_allow_reanchor_when_only_runners=True (default):
+    # locked while normal lot + runner are open, unlocks once only runner(s) remain
     cfg = make_test_config()
     cfg.grid.anchor_policy = "ema_band_lower"
     cfg.profit.runner_enabled = True
     cfg.profit.runner_min_drop_pct = 0.01
     cfg.profit.runner_level_mod = 1
-    cfg.profit.runner_max_budget_frac = 0.5
-    cfg.profit.runner_allow_reanchor_when_only_runners = True  # ignored by ema_band_lower
+    cfg.profit.runner_max_budget_frac = 0.20
+    assert cfg.profit.runner_allow_reanchor_when_only_runners is True
     core = StrategyCore(cfg)
     ts = T0
     for _ in range(30):
         core.on_indicator_bar(Bar(ts=ts, open=45000, high=45100, low=44900, close=45000), ts_close=ts + timedelta(minutes=5))
         ts += timedelta(minutes=5)
     core.anchor_price = Decimal("45000.0")
-    lot = core.on_fill(
-        Fill(ts=ts, client_order_id="R1", side=Side.BUY, price=Decimal("43200"), qty=Decimal("0.010"),
-             kind=OrderKind.ENTRY, level=1, entry_spacing=Decimal("200"), order_id="R1")
+
+    # Open both a normal lot (shallow) and a runner (deep)
+    lot_norm = core.on_fill(
+        Fill(ts=ts, client_order_id="N1", side=Side.BUY, price=Decimal("44900"), qty=Decimal("0.005"),
+             kind=OrderKind.ENTRY, level=1, entry_spacing=Decimal("100"), order_id="N1")
     )
-    assert lot is not None and lot.is_runner
-    for _ in range(25):
+    lot_run = core.on_fill(
+        Fill(ts=ts, client_order_id="R1", side=Side.BUY, price=Decimal("43200"), qty=Decimal("0.010"),
+             kind=OrderKind.ENTRY, level=2, entry_spacing=Decimal("200"), order_id="R1")
+    )
+    assert lot_norm is not None and not lot_norm.is_runner
+    assert lot_run is not None and lot_run.is_runner
+
+    # With normal lot still open, anchor stays locked even if price rallies
+    for _ in range(10):
         core.on_indicator_bar(Bar(ts=ts, open=47000, high=47100, low=46900, close=47000), ts_close=ts + timedelta(minutes=5))
         ts += timedelta(minutes=5)
     assert core.anchor_price == Decimal("45000.0")
+
+    # Close normal lot; only runner remains -> anchor unlocks upward to min(EMA, close)
+    core.on_fill(
+        Fill(ts=ts, client_order_id="XN1", side=Side.SELL, price=Decimal("47000"), qty=lot_norm.remaining_qty,
+             kind=OrderKind.EXIT, lot_id=lot_norm.lot_id, order_id="XN1")
+    )
+    core.drain_events()
+    for _ in range(15):
+        core.on_indicator_bar(Bar(ts=ts, open=47000, high=47100, low=46900, close=47000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    expected = min(e.value for e in core.anchor_band_emas)
+    assert core.anchor_price > Decimal("45000.0")
+    assert abs(float(core.anchor_price) - expected) <= 0.1
+    assert any(ev[1] == "anchor_band_up_runner_only" for ev in core.drain_events())
+
+
+def test_ema_band_lower_down_while_holding_monotonic_step_and_cooldown():
+    cfg = make_test_config()
+    cfg.grid.anchor_policy = "ema_band_lower"
+    cfg.grid.anchor_down_while_holding = True
+    cfg.grid.anchor_down_step_pct = 0.02
+    cfg.grid.anchor_down_cooldown_minutes = 30
+    cfg.grid.price_dedup_gap_frac = 0.5
+    core = StrategyCore(cfg)
+    ts = T0
+    for _ in range(60):
+        core.on_indicator_bar(Bar(ts=ts, open=50000, high=50100, low=49900, close=50000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core.anchor_price == Decimal("50000.0")
+
+    lot = core.on_fill(
+        Fill(ts=ts, client_order_id="E1", side=Side.BUY, price=Decimal("49900"), qty=Decimal("0.005"),
+             kind=OrderKind.ENTRY, level=1, entry_spacing=Decimal("100"), order_id="E1")
+    )
+    assert lot is not None and not lot.is_runner
+
+    # Push price up -> anchor must NEVER move up while holding a normal lot
+    for _ in range(10):
+        core.on_indicator_bar(Bar(ts=ts, open=54000, high=54100, low=53900, close=54000), ts_close=ts + timedelta(minutes=5))
+        ts += timedelta(minutes=5)
+    assert core.anchor_price == Decimal("50000.0")
+
+    # Drop 1% (below 2% step) -> anchor stays locked
+    core.on_indicator_bar(Bar(ts=ts, open=49500, high=49550, low=49450, close=49500), ts_close=ts + timedelta(minutes=5))
+    ts += timedelta(minutes=5)
+    assert core.anchor_price == Decimal("50000.0")
+
+    # Drop 3% (48500, >= 2% below 50000) -> ratchets down to min(EMA, close) = 48500
+    core.drain_events()
+    core.on_indicator_bar(Bar(ts=ts, open=48500, high=48550, low=48450, close=48500), ts_close=ts + timedelta(minutes=5))
+    ts_first_down = ts + timedelta(minutes=5)
+    ts += timedelta(minutes=5)
+    assert core.anchor_price == Decimal("48500.0")
+    assert any(ev[1] == "anchor_band_down_holding" for ev in core.drain_events())
+
+    # Immediate extra 3% drop within 30m cooldown -> stays locked
+    core.on_indicator_bar(Bar(ts=ts, open=47000, high=47050, low=46950, close=47000), ts_close=ts + timedelta(minutes=5))
+    ts += timedelta(minutes=5)
+    assert core.anchor_price == Decimal("48500.0")
+
+    # After 30m cooldown -> ratchets down again
+    ts_after_cd = ts_first_down + timedelta(minutes=30)
+    core.on_indicator_bar(Bar(ts=ts_after_cd, open=47000, high=47050, low=46950, close=47000), ts_close=ts_after_cd)
+    assert core.anchor_price == Decimal("47000.0")
+
+    # Close lot -> flat unlocks both ways and resets cooldown
+    core.on_fill(
+        Fill(ts=ts_after_cd, client_order_id="X1", side=Side.SELL, price=Decimal("52000"), qty=lot.remaining_qty,
+             kind=OrderKind.EXIT, lot_id=lot.lot_id, order_id="X1")
+    )
+    assert core._last_anchor_down_ts is not None
+    core.on_indicator_bar(Bar(ts=ts_after_cd + timedelta(minutes=5), open=52000, high=52100, low=51900, close=52000),
+                          ts_close=ts_after_cd + timedelta(minutes=10))
+    assert core._last_anchor_down_ts is None
+    assert core.anchor_price > Decimal("47000.0")
 
 
 def test_runner_lot_retains_dip_inventory_above_anchor_and_respects_cap():

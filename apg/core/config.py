@@ -123,6 +123,13 @@ class GridConfig(BaseModel):
     trend_ema_bars: int = 576
     # 首档相对锚点的最小回踩比例（独立于后续档距 delta；0.0 时首档保持为 anchor - delta）
     first_level_offset_pct: float = 0.0
+    # v6 持仓锚点管理（ema_band_lower）：持仓期间默认允许锚点随统一基准 min(EMA1h, EMA2h, EMA4h, close) 单调下移（只降不升、无市价下方人工折价）
+    anchor_down_while_holding: bool = True
+    # 持仓单调降锚的最小跌幅比例（相对当前锚点）与最小 Δ 倍数（两者取较大值）
+    anchor_down_step_pct: float = 0.05
+    anchor_down_step_delta: float = 0.0
+    # 持仓连续降锚的最小冷却分钟数（防抖）
+    anchor_down_cooldown_minutes: int = 60
     reanchor_up_when_flat: bool = True
     reanchor_up_threshold_delta: float = 1.0
     reanchor_up_offset_pct: float = 0.0
@@ -329,6 +336,12 @@ class APGConfig(BaseModel):
             raise ValueError("grid.trend_ema_bars must be > 0")
         if not (0.0 <= self.grid.first_level_offset_pct < 0.2):
             raise ValueError("grid.first_level_offset_pct must be in [0, 0.2)")
+        if self.grid.anchor_down_step_pct < 0.0:
+            raise ValueError("grid.anchor_down_step_pct must be >= 0")
+        if self.grid.anchor_down_step_delta < 0.0:
+            raise ValueError("grid.anchor_down_step_delta must be >= 0")
+        if self.grid.anchor_down_cooldown_minutes < 0:
+            raise ValueError("grid.anchor_down_cooldown_minutes must be >= 0")
         if self.grid.anchor_policy == "ema_band_lower":
             if not self.grid.anchor_band_ema_minutes or any(m <= 0 for m in self.grid.anchor_band_ema_minutes):
                 raise ValueError("grid.anchor_band_ema_minutes must be a non-empty list of positive integers")

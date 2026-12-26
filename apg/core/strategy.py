@@ -503,7 +503,7 @@ class StrategyCore:
                     ev = "anchor_band_up" if target > old else "anchor_band_down"
                     self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
                 return
-            if gcfg.anchor_unlock_when_only_runners and all(lot.is_runner for lot in open_lots):
+            if self.config.profit.runner_allow_reanchor_when_only_runners and all(lot.is_runner for lot in open_lots):
                 self._last_anchor_down_ts = None
                 if target != self.anchor_price:
                     old = self.anchor_price
