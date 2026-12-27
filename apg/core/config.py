@@ -36,6 +36,12 @@ class IndicatorConfig(BaseModel):
     reference_ema_period: int = 5
     # V8 慢速日度实现波动率周期（按指标 K 线根数；5m 下 2016 根 = 7 天，用于跨品种无量纲缩放）
     slow_vol_bars: int = 2016
+    # V8.2 稳健慢波动率：用日度 RV 的分位数（默认中位数）替代 EWMA，避免崩盘后 30 日方差宿醉
+    slow_vol_robust_enabled: bool = False
+    slow_vol_robust_quantile: float = 0.5
+    slow_vol_robust_scale: float = 1.0
+    slow_vol_robust_mode: Literal["replace", "cap"] = "replace"
+    slow_vol_robust_scope: Literal["spacing_detach", "spacing", "detach"] = "spacing_detach"
 
     @property
     def timeframe_minutes(self) -> int:
@@ -489,6 +495,11 @@ class APGConfig(BaseModel):
                 raise ValueError("profit.derisk_bounce_buffer_pct must be >= 0")
         if self.indicators.slow_vol_bars <= 1:
             raise ValueError("indicators.slow_vol_bars must be > 1")
+        if self.indicators.slow_vol_robust_enabled:
+            if not (0.0 < self.indicators.slow_vol_robust_quantile <= 1.0):
+                raise ValueError("indicators.slow_vol_robust_quantile must be in (0, 1]")
+            if self.indicators.slow_vol_robust_scale <= 0.0:
+                raise ValueError("indicators.slow_vol_robust_scale must be > 0")
         if self.grid.vol_scaled_depth_enabled:
             if not (0.01 <= self.grid.vol_depth_min < self.grid.vol_depth_max <= 0.6):
                 raise ValueError("grid.vol_depth_min/max invalid")

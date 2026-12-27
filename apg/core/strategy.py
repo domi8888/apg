@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from apg.core.config import APGConfig
@@ -53,6 +53,18 @@ class StrategyCore:
         self.ewma = EWMAVolatility(ic.ewma_lambda)
         slow_lam = 1.0 - 2.0 / (max(2, ic.slow_vol_bars) + 1.0)
         self.slow_vol = EWMAVolatility(slow_lam)
+        self._slow_vol_prev_close: float | None = None
+        self._slow_vol_robust_day: object | None = None
+        self._slow_vol_robust_day_sumsq: float = 0.0
+        self._slow_vol_robust_day_n: int = 0
+        self._slow_vol_robust_window_days: int = max(
+            1, int(round(ic.slow_vol_bars / self.bars_per_day))
+        )
+        self._slow_vol_robust_daily_vars: deque[float] = deque(
+            maxlen=self._slow_vol_robust_window_days
+        )
+        self._slow_vol_robust_daily: float | None = None
+        self._slow_vol_ewma_daily: float | None = None
         self.vol_pct = VolPercentile(ic.vol_percentile_window)
         self.ema_fast = EMA(ic.ema_fast)
         self.ema_slow = EMA(ic.ema_slow)
@@ -107,6 +119,7 @@ class StrategyCore:
         self.last_atr_ratio: float | None = None
         self.last_sigma: float | None = None
         self.last_sigma_daily_slow: float | None = None
+        self.last_sigma_daily_slow_robust: float | None = None
         self.last_vol_pct: float | None = None
         self.last_adx: float | None = None
         self.last_slope: float | None = None
@@ -297,7 +310,35 @@ class StrategyCore:
 
         atr_val = self.atr.update(bar.high, bar.low, close)
         sigma = self.ewma.update(close)
+        prev_slow_close = self._slow_vol_prev_close
+        slow_bar_ret = (
+            math.log(close / prev_slow_close)
+            if prev_slow_close is not None and prev_slow_close > 0.0 and close > 0.0
+            else None
+        )
+        self._slow_vol_prev_close = close
         slow_sigma_bar = self.slow_vol.update(close)
+        if slow_bar_ret is not None:
+            bar_day = (
+                bar.ts.astimezone(timezone.utc).date()
+                if bar.ts.tzinfo is not None
+                else bar.ts.date()
+            )
+            if self._slow_vol_robust_day is None:
+                self._slow_vol_robust_day = bar_day
+            elif bar_day != self._slow_vol_robust_day:
+                if self._slow_vol_robust_day_n > 0:
+                    daily_var = (
+                        self._slow_vol_robust_day_sumsq
+                        / self._slow_vol_robust_day_n
+                        * self.bars_per_day
+                    )
+                    self._slow_vol_robust_daily_vars.append(daily_var)
+                self._slow_vol_robust_day = bar_day
+                self._slow_vol_robust_day_sumsq = 0.0
+                self._slow_vol_robust_day_n = 0
+            self._slow_vol_robust_day_sumsq += slow_bar_ret * slow_bar_ret
+            self._slow_vol_robust_day_n += 1
         self.ema_fast.update(close)
         self.ema_slow.update(close)
         adx_val = self.adx.update(bar.high, bar.low, close)
@@ -325,9 +366,32 @@ class StrategyCore:
         self.last_atr = atr_val
         self.last_atr_ratio = atr_ratio
         self.last_sigma = sigma
-        self.last_sigma_daily_slow = (
+        ewma_daily = (
             slow_sigma_bar * math.sqrt(self.bars_per_day) if slow_sigma_bar is not None else None
         )
+        self._slow_vol_ewma_daily = ewma_daily
+        robust_daily: float | None = None
+        if (
+            ic.slow_vol_robust_enabled
+            and len(self._slow_vol_robust_daily_vars) >= self._slow_vol_robust_window_days
+        ):
+            vals = sorted(self._slow_vol_robust_daily_vars)
+            q = ic.slow_vol_robust_quantile
+            pos = q * (len(vals) - 1)
+            lo = int(math.floor(pos))
+            hi = min(len(vals) - 1, int(math.ceil(pos)))
+            frac = pos - lo
+            qvar = vals[lo] * (1.0 - frac) + vals[hi] * frac
+            robust_daily = math.sqrt(max(0.0, qvar)) * ic.slow_vol_robust_scale
+        self._slow_vol_robust_daily = robust_daily
+        self.last_sigma_daily_slow = ewma_daily
+        if ic.slow_vol_robust_enabled and robust_daily is not None:
+            if ic.slow_vol_robust_mode == "cap" and ewma_daily is not None:
+                self.last_sigma_daily_slow_robust = min(ewma_daily, robust_daily)
+            else:
+                self.last_sigma_daily_slow_robust = robust_daily
+        else:
+            self.last_sigma_daily_slow_robust = ewma_daily
         self.last_vol_pct = vol_pct_val
         self.last_adx = adx_val
         self.last_slope = slope
@@ -379,14 +443,19 @@ class StrategyCore:
         # grid spacing (before fill-rate update)
         if atr_val is not None and atr_val > 0 and ref_float > 0:
             sigma_long = (sigma or 0.0) * math.sqrt(self.bars_per_day)
+            slow_vol_for_spacing = (
+                self.last_sigma_daily_slow_robust
+                if ic.slow_vol_robust_scope in ("spacing_detach", "spacing")
+                else self.last_sigma_daily_slow
+            )
             if (
                 self.config.grid.slow_vol_spacing_mult > 0.0
-                and self.last_sigma_daily_slow is not None
+                and slow_vol_for_spacing is not None
                 and self.config.grid.c_long > 0.0
             ):
                 sigma_long = max(
                     sigma_long,
-                    (self.config.grid.slow_vol_spacing_mult / self.config.grid.c_long) * self.last_sigma_daily_slow,
+                    (self.config.grid.slow_vol_spacing_mult / self.config.grid.c_long) * slow_vol_for_spacing,
                 )
             avg_spread = self.avg_spread(ts_close)
             delta, delta_base, delta_min, delta_max = compute_delta(
@@ -622,8 +691,13 @@ class StrategyCore:
                 detached_any = False
                 # 1) 高位套牢单迁入冻结解套池
                 eff_detach_pct = gcfg.detach_above_pct
-                if gcfg.detach_above_sigma_mult > 0.0 and self.last_sigma_daily_slow:
-                    eff_detach_pct = max(0.03, min(0.25, gcfg.detach_above_sigma_mult * self.last_sigma_daily_slow))
+                slow_vol_for_detach = (
+                    self.last_sigma_daily_slow_robust
+                    if self.config.indicators.slow_vol_robust_scope in ("spacing_detach", "detach")
+                    else self.last_sigma_daily_slow
+                )
+                if gcfg.detach_above_sigma_mult > 0.0 and slow_vol_for_detach:
+                    eff_detach_pct = max(0.03, min(0.25, gcfg.detach_above_sigma_mult * slow_vol_for_detach))
                 above_thresh = target * (Decimal("1") + to_decimal(eff_detach_pct))
                 for lot in open_lots:
                     if lot.is_runner or lot.is_detached:

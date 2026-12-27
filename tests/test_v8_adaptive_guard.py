@@ -7,7 +7,14 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from apg.core.config import APGConfig, GridConfig, ProfitConfig, RegimeConfig, SellDelayConfig
+from apg.core.config import (
+    APGConfig,
+    GridConfig,
+    IndicatorConfig,
+    ProfitConfig,
+    RegimeConfig,
+    SellDelayConfig,
+)
 from apg.core.risk import AccountState
 from apg.core.strategy import StrategyCore
 from apg.core.types import Bar, Fill, OrderKind, Side, TPState
@@ -379,3 +386,79 @@ def test_v8_1_vol_scaled_thresholds_scale_proportionally_across_assets():
     assert th_eth[2] > th_btc[2] * 1.8   # min_bear_dev scales ~2x
 
 
+
+
+def test_v8_robust_slow_vol_ignores_crash_hangover():
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    bars_per_day = 288
+
+    def _cfg(robust: bool) -> APGConfig:
+        return APGConfig(
+            initial_equity=Decimal("6000"),
+            indicators=IndicatorConfig(
+                slow_vol_bars=bars_per_day * 30,
+                slow_vol_robust_enabled=robust,
+                slow_vol_robust_quantile=0.5,
+            ),
+            sell_delay=SellDelayConfig(enabled=False),
+        )
+
+    strat_ewma = StrategyCore(_cfg(False))
+    strat_robust = StrategyCore(_cfg(True))
+
+    price = 100000.0
+    k = 0
+
+    def _feed(ret: float) -> None:
+        nonlocal price, k
+        price *= __import__("math").exp(ret)
+        ts = t0 + timedelta(minutes=5 * k)
+        k += 1
+        bar = _bar(ts, price, spread=price * 0.0002)
+        strat_ewma.on_indicator_bar(bar, ts_close=ts)
+        strat_robust.on_indicator_bar(bar, ts_close=ts)
+
+    # 31 calm days -> both estimators agree closely
+    for _day in range(31):
+        for i in range(bars_per_day):
+            _feed(0.002 if i % 2 == 0 else -0.002)
+    assert strat_ewma.last_sigma_daily_slow is not None
+    assert strat_robust.last_sigma_daily_slow_robust is not None
+    base_ewma = strat_ewma.last_sigma_daily_slow
+    base_robust = strat_robust.last_sigma_daily_slow_robust
+    assert abs(base_robust / base_ewma - 1.0) < 0.02
+
+    # Crash day: jagged +/-5% moves with net -20%; EWMA variance explodes,
+    # robust daily-RV median ignores the single outlier day.
+    for i in range(bars_per_day):
+        _feed(-0.0008 + (0.05 if i % 2 == 0 else -0.05))
+    # First bar of next day finalizes crash-day RV into the rolling window.
+    _feed(0.002)
+    assert strat_ewma.last_sigma_daily_slow is not None
+    assert strat_robust.last_sigma_daily_slow_robust is not None
+    assert strat_ewma.last_sigma_daily_slow > base_ewma * 1.5
+    assert strat_robust.last_sigma_daily_slow_robust < base_robust * 1.15
+
+    # Five normal days later EWMA is still hung over; robust has recovered.
+    for _day in range(5):
+        for i in range(bars_per_day):
+            _feed(0.002 if i % 2 == 0 else -0.002)
+    assert strat_ewma.last_sigma_daily_slow > base_ewma * 1.5
+    assert strat_robust.last_sigma_daily_slow_robust < base_robust * 1.15
+
+
+def test_v8_robust_slow_vol_config_validation():
+    with pytest.raises(ValidationError):
+        APGConfig(
+            indicators=IndicatorConfig(
+                slow_vol_robust_enabled=True,
+                slow_vol_robust_quantile=0.0,
+            )
+        )
+    with pytest.raises(ValidationError):
+        APGConfig(
+            indicators=IndicatorConfig(
+                slow_vol_robust_enabled=True,
+                slow_vol_robust_scale=0.0,
+            )
+        )
