@@ -82,6 +82,48 @@ def test_cumulative_quantization_recovers_truncation_within_budget() -> None:
     assert notional_cum <= Decimal("6000")
 
 
+def test_cumulative_quantization_left_aligned_preserves_level_one() -> None:
+    """High BTC price + steep lwf=1.18 must still emit level 1 (no silent skip) within budget."""
+    for growth in (0.1, 0.0):
+        for px_str in ("85000", "115000"):
+            cfg = make_test_config()
+            cfg.grid.cumulative_quantization = True
+            cfg.grid.level_weight_factor = 1.18
+            cfg.grid.stress_drawdown = 0.085
+            cfg.grid.level_spacing_growth = growth
+            cfg.grid.delta_min_pct = 0.0014
+            cfg.grid.w_grid_max = 1.0
+            cfg.grid.max_levels = 50
+            cfg.instrument.step_size = Decimal("0.001")
+            cfg.instrument.min_qty = Decimal("0.001")
+            cfg.instrument.min_notional = Decimal("50")
+            px = Decimal(px_str)
+            delta = (px * Decimal("0.0014")).quantize(Decimal("0.1"))
+            out_guard: dict = {}
+            grid = calculate_grid(
+                anchor=px,
+                price=px,
+                delta=delta,
+                equity=Decimal("6000"),
+                position_qty=Decimal("0"),
+                open_buy_qty=Decimal("0"),
+                open_buy_notional=Decimal("0"),
+                inventory_utilization=0.0,
+                regime_buy_factor=1.0,
+                risk_buy_factor=1.0,
+                config=cfg.grid,
+                instrument=cfg.instrument,
+                _out_s_guard=out_guard,
+            )
+            assert grid.levels
+            assert grid.levels[0].level == 1
+            assert grid.levels[0].qty == Decimal("0.001")
+            total_notional = sum((lv.qty * lv.price for lv in grid.levels), Decimal("0"))
+            assert total_notional <= Decimal("6000")
+            assert out_guard.get("valid") is True
+            assert out_guard["s_lo"] < out_guard["s_hi"]
+
+
 def test_front_loaded_and_two_tier_weights_preserve_total_budget() -> None:
     cfg = make_test_config()
     cfg.grid.cumulative_quantization = True

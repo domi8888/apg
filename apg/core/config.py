@@ -89,7 +89,7 @@ class GridConfig(BaseModel):
     # V3 执行与定量增强（默认关闭以保持 V1/V2 完全向后兼容）
     # True 时买单上限按 min(ref_price, last_close) 过滤，避免 5m 参考价滞后造成 post-only (GTX) 拒单
     post_only_use_market_price: bool = False
-    # True 时用半步长误差扩散累积量化替代逐档向下取整，消除 0.001 BTC 步长截断损耗且总预算严格封顶
+    # True 时用左对齐误差扩散累积量化（ceil）替代逐档向下取整，保证第 1 档不因步长截断归零跳过，且总预算严格封顶
     cumulative_quantization: bool = False
     # 逐档名义权重系数 w_k = level_weight_factor^(k-1)（<1 近场加码提周转，=1 等权，>1 温和补仓摊薄均价）
     level_weight_factor: float = 1.0

@@ -360,7 +360,7 @@ def test_s_interval_cache_bounds_and_invalidations():
     assert s._intents_version == iv_before
 
     # Equity perturbation crossing a quantization or budget boundary must invalidate
-    s._equity = Decimal("6000.01")
+    s._equity = Decimal("6000.2")
     crossed = s.desired_intents()
     assert crossed != first
 

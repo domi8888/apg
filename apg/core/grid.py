@@ -290,7 +290,7 @@ def calculate_grid(
             b_lv = w * scale_over_norm
             level_notionals_f.append(max_single_notional_f if b_lv >= max_single_notional_f else b_lv)
 
-    cum_raw_steps_f = 0.5 if cum_quant else 0.0
+    cum_raw_steps_f = 0.0
     prev_q_steps = 0
 
     occupied = occupied_levels or ()
@@ -366,16 +366,16 @@ def calculate_grid(
                     q_raw_steps = (notional_lv_f / bid_f) / step_f
                     if cum_quant:
                         cum_raw_steps_f += q_raw_steps
-                        new_q_steps = int(math.floor(cum_raw_steps_f + 1e-12))
+                        new_q_steps = int(math.ceil(cum_raw_steps_f - 1e-12)) if cum_raw_steps_f > 1e-12 else 0
                         diff_steps = new_q_steps - prev_q_steps
                         prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
                         if s_guard_ok and not broke_budget and raw_weights is not None:
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
                             cum_c += c_lv
-                            if cum_c > 0.0:
-                                lo_i = (new_q_steps - 0.5 - 1e-12 + s_eps) / cum_c
-                                hi_i = (new_q_steps + 0.5 - 1e-12 - s_eps) / cum_c
+                            if cum_c > 0.0 and new_q_steps > 0:
+                                lo_i = (new_q_steps - 1.0 + 1e-12 + s_eps) / cum_c
+                                hi_i = (new_q_steps + 1e-12 - s_eps) / cum_c
                                 if lo_i > s_lo:
                                     s_lo = lo_i
                                 if hi_i < s_hi:
@@ -488,16 +488,16 @@ def calculate_grid(
                     q_raw_steps = (notional_lv_f / bid_f) / step_f
                     if cum_quant:
                         cum_raw_steps_f += q_raw_steps
-                        new_q_steps = int(math.floor(cum_raw_steps_f + 1e-12))
+                        new_q_steps = int(math.ceil(cum_raw_steps_f - 1e-12)) if cum_raw_steps_f > 1e-12 else 0
                         diff_steps = new_q_steps - prev_q_steps
                         prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
                         if s_guard_ok and not broke_budget and raw_weights is not None:
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
                             cum_c += c_lv
-                            if cum_c > 0.0:
-                                lo_i = (new_q_steps - 0.5 - 1e-12 + s_eps) / cum_c
-                                hi_i = (new_q_steps + 0.5 - 1e-12 - s_eps) / cum_c
+                            if cum_c > 0.0 and new_q_steps > 0:
+                                lo_i = (new_q_steps - 1.0 + 1e-12 + s_eps) / cum_c
+                                hi_i = (new_q_steps + 1e-12 - s_eps) / cum_c
                                 if lo_i > s_lo:
                                     s_lo = lo_i
                                 if hi_i < s_hi:
