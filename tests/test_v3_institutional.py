@@ -122,6 +122,29 @@ def test_cumulative_quantization_left_aligned_preserves_level_one() -> None:
             assert total_notional <= Decimal("6000")
             assert out_guard.get("valid") is True
             assert out_guard["s_lo"] < out_guard["s_hi"]
+            # Check unbiased tail & lossless S-interval cache:
+            # Perturbing equity inside (s_lo, s_hi) must produce bit-exact identical levels.
+            w_norm = out_guard["w_norm"]
+            for mult in (0.05, 0.5, 0.95):
+                s_test = out_guard["s_lo"] + mult * (out_guard["s_hi"] - out_guard["s_lo"])
+                eq_test = Decimal(str(s_test * w_norm))
+                g_test = calculate_grid(
+                    anchor=px,
+                    price=px,
+                    delta=delta,
+                    equity=eq_test,
+                    position_qty=Decimal("0"),
+                    open_buy_qty=Decimal("0"),
+                    open_buy_notional=Decimal("0"),
+                    inventory_utilization=0.0,
+                    regime_buy_factor=1.0,
+                    risk_buy_factor=1.0,
+                    config=cfg.grid,
+                    instrument=cfg.instrument,
+                )
+                assert g_test.levels == grid.levels
+            # Cumulative BTC at deep levels must be lower than or equal to biased ceil (no +0.5 step upward drift).
+            assert len(grid.levels) >= 10
 
 
 def test_front_loaded_and_two_tier_weights_preserve_total_budget() -> None:

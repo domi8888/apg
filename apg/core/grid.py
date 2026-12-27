@@ -366,7 +366,12 @@ def calculate_grid(
                     q_raw_steps = (notional_lv_f / bid_f) / step_f
                     if cum_quant:
                         cum_raw_steps_f += q_raw_steps
-                        new_q_steps = int(math.ceil(cum_raw_steps_f - 1e-12)) if cum_raw_steps_f > 1e-12 else 0
+                        unbiased_q = int(math.floor(cum_raw_steps_f + 0.5 + 1e-12)) if cum_raw_steps_f > 1e-12 else 0
+                        if level == 1 and cum_raw_steps_f > 1e-12 and unbiased_q < 1:
+                            new_q_steps = 1
+                        else:
+                            new_q_steps = max(prev_q_steps, unbiased_q)
+                        prev_before = prev_q_steps
                         diff_steps = new_q_steps - prev_q_steps
                         prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
@@ -374,8 +379,12 @@ def calculate_grid(
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
                             cum_c += c_lv
                             if cum_c > 0.0 and new_q_steps > 0:
-                                lo_i = (new_q_steps - 1.0 + 1e-12 + s_eps) / cum_c
-                                hi_i = (new_q_steps + 1e-12 - s_eps) / cum_c
+                                if new_q_steps == 1 and (level == 1 or prev_before == 1):
+                                    lo_i = (1e-12 + s_eps) / cum_c if level == 1 else 0.0
+                                    hi_i = (1.5 - 1e-12 - s_eps) / cum_c
+                                else:
+                                    lo_i = (new_q_steps - 0.5 - 1e-12 + s_eps) / cum_c
+                                    hi_i = (new_q_steps + 0.5 - 1e-12 - s_eps) / cum_c
                                 if lo_i > s_lo:
                                     s_lo = lo_i
                                 if hi_i < s_hi:
@@ -488,7 +497,12 @@ def calculate_grid(
                     q_raw_steps = (notional_lv_f / bid_f) / step_f
                     if cum_quant:
                         cum_raw_steps_f += q_raw_steps
-                        new_q_steps = int(math.ceil(cum_raw_steps_f - 1e-12)) if cum_raw_steps_f > 1e-12 else 0
+                        unbiased_q = int(math.floor(cum_raw_steps_f + 0.5 + 1e-12)) if cum_raw_steps_f > 1e-12 else 0
+                        if level == 1 and cum_raw_steps_f > 1e-12 and unbiased_q < 1:
+                            new_q_steps = 1
+                        else:
+                            new_q_steps = max(prev_q_steps, unbiased_q)
+                        prev_before = prev_q_steps
                         diff_steps = new_q_steps - prev_q_steps
                         prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
@@ -496,8 +510,12 @@ def calculate_grid(
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
                             cum_c += c_lv
                             if cum_c > 0.0 and new_q_steps > 0:
-                                lo_i = (new_q_steps - 1.0 + 1e-12 + s_eps) / cum_c
-                                hi_i = (new_q_steps + 1e-12 - s_eps) / cum_c
+                                if new_q_steps == 1 and (level == 1 or prev_before == 1):
+                                    lo_i = (1e-12 + s_eps) / cum_c if level == 1 else 0.0
+                                    hi_i = (1.5 - 1e-12 - s_eps) / cum_c
+                                else:
+                                    lo_i = (new_q_steps - 0.5 - 1e-12 + s_eps) / cum_c
+                                    hi_i = (new_q_steps + 0.5 - 1e-12 - s_eps) / cum_c
                                 if lo_i > s_lo:
                                     s_lo = lo_i
                                 if hi_i < s_hi:
