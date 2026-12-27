@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS lots (
     high_water TEXT,
     wait_started_ts TEXT,
     entry_notional TEXT,
-    is_runner INTEGER DEFAULT 0
+    is_runner INTEGER DEFAULT 0,
+    anchor_epoch INTEGER DEFAULT 0,
+    is_detached INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS core_position (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -196,6 +198,10 @@ class SQLiteStore:
         }
         if "is_runner" not in lot_cols:
             self.conn.execute("ALTER TABLE lots ADD COLUMN is_runner INTEGER DEFAULT 0")
+        if "anchor_epoch" not in lot_cols:
+            self.conn.execute("ALTER TABLE lots ADD COLUMN anchor_epoch INTEGER DEFAULT 0")
+        if "is_detached" not in lot_cols:
+            self.conn.execute("ALTER TABLE lots ADD COLUMN is_detached INTEGER DEFAULT 0")
 
     def close(self) -> None:
         self.conn.close()
@@ -408,7 +414,8 @@ class SQLiteStore:
             "lot_id", "entry_order_id", "entry_time", "entry_price", "entry_spacing",
             "original_qty", "remaining_qty", "entry_fee", "target_profit_rate",
             "target_profit_amount", "target_price", "exit_qty", "realized_pnl", "status",
-            "level", "tp_state", "sell_price", "high_water", "wait_started_ts", "entry_notional", "is_runner",
+            "level", "tp_state", "sell_price", "high_water", "wait_started_ts", "entry_notional",
+            "is_runner", "anchor_epoch", "is_detached",
         ]
         values = []
         for c in cols:
@@ -445,6 +452,8 @@ class SQLiteStore:
             for k in ("entry_time", "wait_started_ts"):
                 d[k] = datetime.fromisoformat(d[k]) if d[k] else None
             d["is_runner"] = bool(d.get("is_runner", 0))
+            d["anchor_epoch"] = int(d.get("anchor_epoch", 0) or 0)
+            d["is_detached"] = bool(d.get("is_detached", 0))
             out.append(d)
         return out
 

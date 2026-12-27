@@ -130,6 +130,24 @@ class GridConfig(BaseModel):
     anchor_down_step_delta: float = 0.0
     # 持仓连续降锚的最小冷却分钟数（防抖）
     anchor_down_cooldown_minutes: int = 60
+    # V7 双池架构（活跃网格池 + 冻结解套池，默认全部关闭保持向后兼容）
+    # True 时每次锚点切换递增 anchor_epoch，occupied_levels 仅统计当前 epoch 的活跃 Lot，防止旧单占坑新近场槽位
+    epoch_slot_isolation: bool = False
+    # True 时启用冻结解套池：脱离活跃区间的套牢单迁入解套池（仍占总预算与价格去重），清空活跃单后解锁锚点回归 ema_band_lower
+    detach_pool_enabled: bool = False
+    # 高位套牢迁入解套池阈值：entry_price >= target * (1 + detach_above_pct) 且持仓满 detach_min_age_hours
+    detach_above_pct: float = 0.04
+    detach_min_age_hours: float = 12.0
+    # 低位反弹解锁阈值：target >= anchor * (1 + reanchor_up_pct) 且未隔离普通单预算占比 <= reanchor_up_max_active_frac
+    reanchor_up_pct: float = 0.015
+    reanchor_up_max_active_frac: float = 0.25
+    # 仓位水位门控：总库存利用率 inv_util > reanchor_max_inv_util 时禁止向上解锁重锚，防满仓追高
+    reanchor_max_inv_util: float = 0.65
+    # 解锁重锚最小冷却分钟数
+    reanchor_cooldown_minutes: int = 60
+    # 解套池减压阀：当解套池名义敞口占总预算比例超过 detach_pool_throttle_util 时，活跃池买单量乘 detach_pool_throttle_mult
+    detach_pool_throttle_util: float = 0.30
+    detach_pool_throttle_mult: float = 0.50
     reanchor_up_when_flat: bool = True
     reanchor_up_threshold_delta: float = 1.0
     reanchor_up_offset_pct: float = 0.0
@@ -214,6 +232,16 @@ class ProfitConfig(BaseModel):
     runner_ignore_in_dedup: bool = False
     # 5) 持仓期间正资金费实时摊入单笔 Lot 保本止盈底线
     accrue_funding_to_lot_tp: bool = False
+    # V7 冻结解套池独立退出策略（不误伤活跃网格池，默认关闭）
+    # 仅对 is_detached=True 的解套池 Lot 启用独立账龄衰减微利脱手
+    detached_age_decay_enabled: bool = False
+    detached_age_decay_start_hours: float = 6.0
+    detached_age_decay_span_hours: float = 24.0
+    detached_age_decay_floor_g: float = 0.0005
+    # True 时 profit_shave 仅定向削顶冻结解套池中的最高价 Lot，绝不干扰活跃网格池
+    profit_shave_detached_only: bool = False
+    # 当冻结解套池非空时，活跃池盈利划入 _shave_pool 的加速倍数（上限 1.0）
+    detached_shave_pool_boost_mult: float = 1.0
 
 
 class FillRateConfig(BaseModel):
@@ -345,6 +373,19 @@ class APGConfig(BaseModel):
         if self.grid.anchor_policy == "ema_band_lower":
             if not self.grid.anchor_band_ema_minutes or any(m <= 0 for m in self.grid.anchor_band_ema_minutes):
                 raise ValueError("grid.anchor_band_ema_minutes must be a non-empty list of positive integers")
+        if self.grid.detach_pool_enabled:
+            if self.grid.price_dedup_gap_frac <= 0.0:
+                raise ValueError("grid.price_dedup_gap_frac must be > 0 when grid.detach_pool_enabled=True")
+            if not (0.0 < self.grid.detach_above_pct < 0.5):
+                raise ValueError("grid.detach_above_pct must be in (0, 0.5)")
+            if not (0.0 < self.grid.reanchor_up_pct < 0.5):
+                raise ValueError("grid.reanchor_up_pct must be in (0, 0.5)")
+            if not (0.0 <= self.grid.reanchor_max_inv_util <= 1.0):
+                raise ValueError("grid.reanchor_max_inv_util must be in [0, 1]")
+            if not (0.0 <= self.grid.detach_pool_throttle_mult <= 1.0):
+                raise ValueError("grid.detach_pool_throttle_mult must be in [0, 1]")
+        if self.profit.detached_shave_pool_boost_mult < 1.0:
+            raise ValueError("profit.detached_shave_pool_boost_mult must be >= 1.0")
         if not (0 < self.fill_rate.c_min <= 1.0 <= self.fill_rate.c_max):
             raise ValueError("fill_rate requires c_min <= 1 <= c_max")
         if self.risk.warning_inventory_utilization > self.risk.high_risk_inventory_utilization:

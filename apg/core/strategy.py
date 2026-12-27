@@ -93,6 +93,8 @@ class StrategyCore:
         self.current_regime: Regime = Regime.RANGE
         self.anchor_price: Decimal | None = None
         self._last_anchor_down_ts: datetime | None = None
+        self._anchor_epoch: int = 0
+        self._last_reanchor_ts: datetime | None = None
         self.delta: Decimal | None = None
         self.delta_base: Decimal = Decimal("0")
         self.delta_min: Decimal = Decimal("0")
@@ -495,11 +497,14 @@ class StrategyCore:
                 self._event(ts_close, "anchor_init", {"anchor": str(self.anchor_price)})
                 return
             open_lots = self.ledger.open_lots()
+            use_epoch = gcfg.epoch_slot_isolation or gcfg.detach_pool_enabled
             if not open_lots:
                 self._last_anchor_down_ts = None
                 if target != self.anchor_price:
                     old = self.anchor_price
                     self.anchor_price = target
+                    if use_epoch:
+                        self._anchor_epoch += 1
                     ev = "anchor_band_up" if target > old else "anchor_band_down"
                     self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
                 return
@@ -508,9 +513,77 @@ class StrategyCore:
                 if target != self.anchor_price:
                     old = self.anchor_price
                     self.anchor_price = target
+                    if use_epoch:
+                        self._anchor_epoch += 1
                     ev = "anchor_band_up_runner_only" if target > old else "anchor_band_down_runner_only"
                     self._event(ts_close, ev, {"from": str(old), "to": str(self.anchor_price)})
                 return
+            if gcfg.detach_pool_enabled:
+                inv_util = self._inventory_utilization(price_for_cap)
+                reanchor_cd_ok = (
+                    gcfg.reanchor_cooldown_minutes <= 0
+                    or self._last_reanchor_ts is None
+                    or (ts_close - self._last_reanchor_ts) >= timedelta(minutes=gcfg.reanchor_cooldown_minutes)
+                )
+                detached_any = False
+                # 1) 高位套牢单迁入冻结解套池
+                above_thresh = target * (Decimal("1") + to_decimal(gcfg.detach_above_pct))
+                for lot in open_lots:
+                    if lot.is_runner or lot.is_detached:
+                        continue
+                    age_h = (ts_close - lot.entry_time).total_seconds() / 3600.0
+                    if lot.entry_price >= above_thresh and age_h >= gcfg.detach_min_age_hours:
+                        lot.is_detached = True
+                        detached_any = True
+                        self._event(
+                            ts_close,
+                            "lot_detached_high",
+                            {"lot_id": lot.lot_id, "entry_price": str(lot.entry_price), "target": str(target)},
+                        )
+                # 2) 低位反弹滞留解锁：价格反弹脱离旧锚，且剩余活跃普通单占总预算比例足够小
+                up_thresh = self.anchor_price * (Decimal("1") + to_decimal(gcfg.reanchor_up_pct))
+                if target >= up_thresh and reanchor_cd_ok and inv_util <= gcfg.reanchor_max_inv_util:
+                    active_normals = [l for l in open_lots if not l.is_runner and not l.is_detached]
+                    if active_normals:
+                        budget = max(Decimal("1"), self._equity * self._w_grid_max_dec())
+                        active_notional = sum((l.remaining_qty * l.entry_price for l in active_normals), Decimal("0"))
+                        if float(active_notional / budget) <= gcfg.reanchor_up_max_active_frac:
+                            for lot in active_normals:
+                                lot.is_detached = True
+                                detached_any = True
+                                self._event(
+                                    ts_close,
+                                    "lot_detached_rebound",
+                                    {"lot_id": lot.lot_id, "entry_price": str(lot.entry_price), "target": str(target)},
+                                )
+                if detached_any:
+                    self.ledger._version += 1
+                    self._tp_state_version += 1
+                # 3) 当所有未平单均为 Runner 或冻结解套池单时，按仓位水位门控解锁锚点
+                allow_runner = self.config.profit.runner_allow_reanchor_when_only_runners
+                if all((allow_runner and lot.is_runner) or lot.is_detached for lot in open_lots):
+                    if target != self.anchor_price:
+                        can_move = reanchor_cd_ok and (
+                            target < self.anchor_price or inv_util <= gcfg.reanchor_max_inv_util
+                        )
+                        if can_move:
+                            old = self.anchor_price
+                            self.anchor_price = target
+                            self._anchor_epoch += 1
+                            self._last_reanchor_ts = ts_close
+                            self._last_anchor_down_ts = None
+                            ev = "anchor_band_up_detached" if target > old else "anchor_band_down_detached"
+                            self._event(
+                                ts_close,
+                                ev,
+                                {
+                                    "from": str(old),
+                                    "to": str(self.anchor_price),
+                                    "epoch": self._anchor_epoch,
+                                    "inv_util": round(inv_util, 4),
+                                },
+                            )
+                    return
             if gcfg.anchor_down_while_holding and target < self.anchor_price:
                 drop_needed = Decimal("0")
                 if gcfg.anchor_down_step_pct > 0:
@@ -525,6 +598,8 @@ class StrategyCore:
                 if cooldown_ok and (self.anchor_price - target) >= drop_needed:
                     old = self.anchor_price
                     self.anchor_price = target
+                    if use_epoch:
+                        self._anchor_epoch += 1
                     self._last_anchor_down_ts = ts_close
                     self._event(ts_close, "anchor_band_down_holding", {"from": str(old), "to": str(self.anchor_price)})
             return
@@ -863,7 +938,12 @@ class StrategyCore:
                         )
 
             existing = self.ledger._order_to_lot.get(fill.order_id or fill.client_order_id)
-            lot = self.ledger.add_entry_fill(fill, g_rate, is_runner=is_runner)
+            lot = self.ledger.add_entry_fill(
+                fill,
+                g_rate,
+                is_runner=is_runner,
+                anchor_epoch=self._anchor_epoch,
+            )
             if existing is None:
                 self._event(
                     fill.ts,
@@ -910,7 +990,13 @@ class StrategyCore:
             delta_realized = lot.realized_pnl - prev_realized
             if self.config.profit.profit_shave_enabled:
                 if delta_realized > 0:
-                    self._shave_pool += delta_realized * to_decimal(self.config.profit.profit_shave_pool_frac)
+                    pool_frac = self.config.profit.profit_shave_pool_frac
+                    if (
+                        self.config.profit.detached_shave_pool_boost_mult > 1.0
+                        and any(l.is_detached for l in self.ledger.open_lots())
+                    ):
+                        pool_frac = min(1.0, pool_frac * self.config.profit.detached_shave_pool_boost_mult)
+                    self._shave_pool += delta_realized * to_decimal(pool_frac)
                 elif delta_realized < 0:
                     self._shave_pool = max(Decimal("0"), self._shave_pool + delta_realized)
             self._recent_fill_ts.append(fill.ts)
@@ -1023,6 +1109,17 @@ class StrategyCore:
         # ---------------- Entry side (exact interval cache) ----------------
         if self.risk_state in (RiskState.NORMAL, RiskState.WARNING) and self.last_ref_price is not None:
             buy_factor = self.last_risk_eval.buy_factor if self.last_risk_eval else 1.0
+            detach_throttle_factor = 1.0
+            if gcfg.detach_pool_enabled and gcfg.detach_pool_throttle_util > 0:
+                budget_ref = self._equity * self._w_grid_max_dec()
+                if budget_ref > 0:
+                    detached_notional = sum(
+                        (l.remaining_qty * l.entry_price for l in self.ledger.open_lots() if l.is_detached),
+                        Decimal("0"),
+                    )
+                    if float(detached_notional / budget_ref) > gcfg.detach_pool_throttle_util:
+                        detach_throttle_factor = gcfg.detach_pool_throttle_mult
+            eff_buy_factor = buy_factor * detach_throttle_factor
             need_inv = gcfg.inventory_decay or ecfg.skew_enabled
             inv_util = self._inventory_utilization(self.last_ref_price) if need_inv else 0.0
             sizing_delta = (
@@ -1043,10 +1140,13 @@ class StrategyCore:
             struct_entry_key = (
                 self.warmup_ready,
                 self.anchor_price,
+                self._anchor_epoch,
                 self.delta,
                 sizing_delta,
                 self.risk_state,
-                buy_factor,
+                eff_buy_factor,
+                gcfg.epoch_slot_isolation,
+                gcfg.detach_pool_enabled,
                 self.current_regime,
                 self.last_ref_price,
                 self.effective_stress_drawdown,
@@ -1095,7 +1195,7 @@ class StrategyCore:
                     buy_scale_f = (
                         inv_fac_f
                         * max(0.0, self.regime_engine.buy_factor(self.current_regime))
-                        * max(0.0, buy_factor)
+                        * max(0.0, eff_buy_factor)
                     )
                     budget_new_f = float(budget_new)
                     s_new = budget_new_f * buy_scale_f / sg["w_norm"]
@@ -1122,7 +1222,16 @@ class StrategyCore:
                     self._entry_cache_s_guard = None
                 else:
                     open_lots = self.ledger.open_lots()
-                    occupied = {lot.level for lot in open_lots if lot.level is not None}
+                    if gcfg.epoch_slot_isolation or gcfg.detach_pool_enabled:
+                        occupied = {
+                            lot.level
+                            for lot in open_lots
+                            if lot.level is not None
+                            and not lot.is_detached
+                            and lot.anchor_epoch == self._anchor_epoch
+                        }
+                    else:
+                        occupied = {lot.level for lot in open_lots if lot.level is not None}
                     lot_prices = [
                         lot.entry_price
                         for lot in open_lots
@@ -1145,7 +1254,7 @@ class StrategyCore:
                         open_buy_notional=Decimal("0"),
                         inventory_utilization=inv_util,
                         regime_buy_factor=self.regime_engine.buy_factor(self.current_regime),
-                        risk_buy_factor=buy_factor,
+                        risk_buy_factor=eff_buy_factor,
                         config=gcfg,
                         instrument=self.config.instrument,
                         occupied_levels=occupied,
@@ -1243,6 +1352,11 @@ class StrategyCore:
             pcfg.age_decay_start_hours,
             pcfg.age_decay_span_hours,
             pcfg.age_decay_floor_g,
+            pcfg.detached_age_decay_enabled,
+            pcfg.detached_age_decay_start_hours,
+            pcfg.detached_age_decay_span_hours,
+            pcfg.detached_age_decay_floor_g,
+            pcfg.profit_shave_detached_only,
             pcfg.accrue_funding_to_lot_tp,
             pcfg.basket_recycle_mode,
             ecfg.max_active_tp,
@@ -1261,7 +1375,7 @@ class StrategyCore:
                     or market_floor <= self._exit_cache_min_raw_px
                 )
                 and (
-                    not pcfg.age_decay_tp_enabled
+                    (not pcfg.age_decay_tp_enabled and not pcfg.detached_age_decay_enabled)
                     or self._exit_cache_next_age_ts is None
                     or (now_ts is not None and now_ts < self._exit_cache_next_age_ts)
                 )
@@ -1282,13 +1396,17 @@ class StrategyCore:
         shave_lot_id: str | None = None
         shave_sell_px: Decimal | None = None
         if shave_possible:
-            non_runners = [l for l in open_active if not l.is_runner]
-            if non_runners:
-                top_lot = max(non_runners, key=lambda l: (l.entry_price, l.lot_id))
+            if pcfg.profit_shave_detached_only:
+                shave_pool_candidates = [l for l in open_active if l.is_detached]
+            else:
+                shave_pool_candidates = [l for l in open_active if not l.is_runner]
+            if shave_pool_candidates:
+                top_lot = max(shave_pool_candidates, key=lambda l: (l.entry_price, l.lot_id))
                 ref_cmp = self.last_close or self.last_ref_price or top_lot.entry_price
                 age_h = (now_ts - top_lot.entry_time).total_seconds() / 3600.0
                 drop_pct = float((top_lot.entry_price - ref_cmp) / top_lot.entry_price) if top_lot.entry_price > 0 else 0.0
-                if age_h >= pcfg.profit_shave_min_age_hours and drop_pct >= pcfg.profit_shave_min_drop_pct:
+                min_age_ok = pcfg.profit_shave_detached_only or (age_h >= pcfg.profit_shave_min_age_hours)
+                if min_age_ok and drop_pct >= pcfg.profit_shave_min_drop_pct:
                     top_cost = top_lot.remaining_qty * top_lot.entry_price
                     fund_acc = max(Decimal("0"), self._lot_funding.get(top_lot.lot_id, Decimal("0")))
                     # 仅在解锁池足以把目标卖价压低至少 0.2% 时才介入，避免无意义微改单
@@ -1307,6 +1425,8 @@ class StrategyCore:
         next_age_ts: datetime | None = None
         age_start_h = pcfg.age_decay_start_hours
         age_start_next_step = math.floor(age_start_h) + 1
+        det_age_start_h = pcfg.detached_age_decay_start_hours
+        det_age_start_next_step = math.floor(det_age_start_h) + 1
         for lot in open_active:
             price = lot.sell_price
             assert price is not None
@@ -1315,21 +1435,31 @@ class StrategyCore:
                 if pcfg.accrue_funding_to_lot_tp
                 else Decimal("0")
             )
-            if (
-                pcfg.age_decay_tp_enabled
+            use_det_decay = (
+                lot.is_detached
+                and pcfg.detached_age_decay_enabled
+                and now_ts is not None
+                and lot.lot_id != shave_lot_id
+            )
+            use_std_decay = (
+                not use_det_decay
+                and pcfg.age_decay_tp_enabled
                 and (not lot.is_runner or pcfg.age_decay_apply_to_runners)
                 and now_ts is not None
                 and lot.lot_id != shave_lot_id
-            ):
+            )
+            if use_det_decay or use_std_decay:
+                eff_start_h = det_age_start_h if use_det_decay else age_start_h
+                eff_next_step = det_age_start_next_step if use_det_decay else age_start_next_step
+                eff_span = max(1.0, pcfg.detached_age_decay_span_hours if use_det_decay else pcfg.age_decay_span_hours)
+                eff_floor_g = pcfg.detached_age_decay_floor_g if use_det_decay else pcfg.age_decay_floor_g
                 age_h_step = math.floor((now_ts - lot.entry_time).total_seconds() / 3600.0)
-                if age_h_step > age_start_h:
+                if age_h_step > eff_start_h:
                     lot_next_ts = lot.entry_time + timedelta(hours=age_h_step + 1)
-                    span = max(1.0, pcfg.age_decay_span_hours)
-                    alpha = min(1.0, (age_h_step - age_start_h) / span)
+                    alpha = min(1.0, (age_h_step - eff_start_h) / eff_span)
                     g0 = float(lot.target_profit_rate)
-                    gf = pcfg.age_decay_floor_g
-                    if g0 > gf:
-                        g_eff = to_decimal(max(gf, g0 - alpha * (g0 - gf)))
+                    if g0 > eff_floor_g:
+                        g_eff = to_decimal(max(eff_floor_g, g0 - alpha * (g0 - eff_floor_g)))
                         decayed_profit = lot.entry_price * lot.remaining_qty * g_eff
                         price = quantize_up(
                             (lot.entry_price * lot.remaining_qty + lot.entry_fee + fund_acc + decayed_profit)
@@ -1339,7 +1469,7 @@ class StrategyCore:
                     elif fund_acc > 0:
                         price = quantize_up(price + fund_acc / lot.remaining_qty, tick)
                 else:
-                    lot_next_ts = lot.entry_time + timedelta(hours=age_start_next_step)
+                    lot_next_ts = lot.entry_time + timedelta(hours=eff_next_step)
                     if fund_acc > 0:
                         price = quantize_up(price + fund_acc / lot.remaining_qty, tick)
                 if next_age_ts is None or lot_next_ts < next_age_ts:

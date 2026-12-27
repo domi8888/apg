@@ -34,6 +34,8 @@ class Lot:
     wait_started_ts: datetime | None = None
     entry_notional: Decimal = Decimal("0")
     is_runner: bool = False
+    anchor_epoch: int = 0
+    is_detached: bool = False
 
     def recompute_target(self, tick_size: Decimal) -> None:
         if self.remaining_qty <= 0:
@@ -75,7 +77,13 @@ class LotLedger:
         self._version: int = 0
 
     # ------------------------------------------------------------------ entries
-    def add_entry_fill(self, fill: Fill, target_rate: Decimal, is_runner: bool = False) -> Lot:
+    def add_entry_fill(
+        self,
+        fill: Fill,
+        target_rate: Decimal,
+        is_runner: bool = False,
+        anchor_epoch: int = 0,
+    ) -> Lot:
         """Add/merge a buy fill into the lot keyed by entry order."""
         if fill.side is not Side.BUY or fill.kind is not OrderKind.ENTRY:
             raise ValueError("add_entry_fill requires a BUY ENTRY fill")
@@ -118,6 +126,7 @@ class LotLedger:
             level=fill.level,
             entry_notional=fill.price * fill.qty,
             is_runner=is_runner,
+            anchor_epoch=anchor_epoch,
         )
         lot.recompute_target(self.tick_size)
         self.lots[lot_id] = lot
