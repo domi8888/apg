@@ -34,6 +34,8 @@ class IndicatorConfig(BaseModel):
     slope_lookback: int = 10
     reference_price_mode: Literal["close", "ema"] = "ema"
     reference_ema_period: int = 5
+    # V8 慢速日度实现波动率周期（按指标 K 线根数；5m 下 2016 根 = 7 天，用于跨品种无量纲缩放）
+    slow_vol_bars: int = 2016
 
     @property
     def timeframe_minutes(self) -> int:
@@ -89,7 +91,7 @@ class GridConfig(BaseModel):
     # V3 执行与定量增强（默认关闭以保持 V1/V2 完全向后兼容）
     # True 时买单上限按 min(ref_price, last_close) 过滤，避免 5m 参考价滞后造成 post-only (GTX) 拒单
     post_only_use_market_price: bool = False
-    # True 时用左对齐误差扩散累积量化（ceil）替代逐档向下取整，保证第 1 档不因步长截断归零跳过，且总预算严格封顶
+    # True 时用“第 1 档保底 1 步长 + 后续档位无偏半步长误差扩散累积量化”替代逐档向下取整，防高价静默跳过第 1 档且消除整梯队向上偏置
     cumulative_quantization: bool = False
     # 逐档名义权重系数 w_k = level_weight_factor^(k-1)（<1 近场加码提周转，=1 等权，>1 温和补仓摊薄均价）
     level_weight_factor: float = 1.0
@@ -167,6 +169,23 @@ class GridConfig(BaseModel):
     weekend_spacing_mult: float = 0.70
     delta_update_min_interval_min: int = 30
     delta_update_threshold: float = 0.15
+    # V8 宏观逆势/回撤自适应网格护栏（默认关闭，保持 V1–V7 100% 向后兼容）
+    bear_guard_enabled: bool = False
+    bear_guard_start_drop_pct: float = 0.025
+    bear_guard_full_drop_pct: float = 0.08
+    bear_guard_dd_start: float = 0.03
+    bear_guard_dd_full: float = 0.08
+    bear_guard_min_buy_factor: float = 0.30
+    bear_guard_max_spacing_mult: float = 1.80
+    bear_guard_soft_inv_cap: float = 0.55
+    bear_guard_cap_buy_factor: float = 0.20
+    # V8.1 跨品种无量纲波动率归一化（基于 7 日慢波动率 sigma_slow，默认关闭保持向后兼容）
+    slow_vol_spacing_mult: float = 0.0
+    vol_scaled_depth_enabled: bool = False
+    vol_depth_mult: float = 3.5
+    vol_depth_min: float = 0.07
+    vol_depth_max: float = 0.22
+    detach_above_sigma_mult: float = 0.0
 
 
 class ProfitConfig(BaseModel):
@@ -242,6 +261,48 @@ class ProfitConfig(BaseModel):
     profit_shave_detached_only: bool = False
     # 当冻结解套池非空时，活跃池盈利划入 _shave_pool 的加速倍数（上限 1.0）
     detached_shave_pool_boost_mult: float = 1.0
+    # V8 趋势感知 Runner 准入 + Maker 追踪止盈（默认全部关闭）
+    runner_bull_min_drop_pct: float | None = None
+    runner_bull_level_mod: int | None = None
+    runner_bear_max_budget_frac: float | None = None
+    runner_trail_enabled: bool = False
+    runner_trail_activate_pct: float = 0.015
+    runner_trail_retrace_pct: float = 0.008
+    runner_trail_atr_mult: float = 0.0
+    runner_trail_floor_gain_pct: float = 0.004
+    runner_trail_max_gain_pct: float | None = None
+    runner_trail_sell_offset_pct: float = 0.0003
+    runner_trail_bear_exit_gain_pct: float | None = None
+    # V8 机构级 Maker 逆势库存降险（严格 post-only 限价单，默认关闭）
+    derisk_enabled: bool = False
+    derisk_ema_bars: int = 864
+    derisk_confirm_hours: float = 0.0
+    derisk_dd_trigger: float = 0.04
+    derisk_high_inv_trigger: float = 0.70
+    derisk_bear_dev_trigger: float = 0.035
+    derisk_min_bear_dev: float = 0.015
+    derisk_target_inv_util: float = 0.35
+    derisk_min_lot_drop_pct: float = 0.02
+    derisk_bounce_buffer_pct: float = 0.0015
+    derisk_reprice_min_pct: float = 0.0025
+    derisk_cooldown_minutes: int = 45
+    derisk_max_lots_per_step: int = 1
+    derisk_entry_buy_factor: float = 0.20
+    derisk_include_runners: bool = True
+    # V8.1 无量纲 Z-score / 波动率缩放模式（跨品种自适应，默认关闭保持向后兼容）
+    derisk_vol_scaled: bool = False
+    derisk_min_bear_z: float = 1.5
+    derisk_bear_dev_z: float = 2.0
+    derisk_dd_sigma_mult: float = 2.4
+    derisk_dd_min: float = 0.04
+    derisk_dd_max: float = 0.20
+    derisk_min_lot_drop_z: float = 1.0
+    runner_vol_scaled: bool = False
+    runner_min_drop_sigma_mult: float = 0.45
+    runner_gain_sigma_mult: float = 0.65
+    runner_trail_activate_sigma_mult: float = 0.60
+    runner_trail_retrace_sigma_mult: float = 0.30
+    runner_trail_floor_sigma_mult: float = 0.48
 
 
 class FillRateConfig(BaseModel):
@@ -386,6 +447,53 @@ class APGConfig(BaseModel):
                 raise ValueError("grid.detach_pool_throttle_mult must be in [0, 1]")
         if self.profit.detached_shave_pool_boost_mult < 1.0:
             raise ValueError("profit.detached_shave_pool_boost_mult must be >= 1.0")
+        if self.grid.bear_guard_enabled:
+            if not (0.0 <= self.grid.bear_guard_start_drop_pct < self.grid.bear_guard_full_drop_pct <= 0.5):
+                raise ValueError("grid.bear_guard start/full drop pct invalid")
+            if self.grid.bear_guard_dd_start > 0 and self.grid.bear_guard_dd_full <= self.grid.bear_guard_dd_start:
+                raise ValueError("grid.bear_guard_dd_full must be > bear_guard_dd_start")
+            if not (0.0 < self.grid.bear_guard_min_buy_factor <= 1.0):
+                raise ValueError("grid.bear_guard_min_buy_factor must be in (0, 1]")
+            if self.grid.bear_guard_max_spacing_mult < 1.0:
+                raise ValueError("grid.bear_guard_max_spacing_mult must be >= 1.0")
+            if not (0.0 <= self.grid.bear_guard_soft_inv_cap <= 1.0):
+                raise ValueError("grid.bear_guard_soft_inv_cap must be in [0, 1]")
+            if not (0.0 < self.grid.bear_guard_cap_buy_factor <= 1.0):
+                raise ValueError("grid.bear_guard_cap_buy_factor must be in (0, 1]")
+        if self.profit.runner_bear_max_budget_frac is not None:
+            if not (0.0 <= self.profit.runner_bear_max_budget_frac <= self.profit.runner_max_budget_frac + 1e-12):
+                raise ValueError("profit.runner_bear_max_budget_frac must be in [0, runner_max_budget_frac]")
+        if self.profit.runner_trail_enabled:
+            if self.profit.runner_trail_activate_pct <= 0.0:
+                raise ValueError("profit.runner_trail_activate_pct must be > 0")
+            if self.profit.runner_trail_retrace_pct <= 0.0:
+                raise ValueError("profit.runner_trail_retrace_pct must be > 0")
+            if self.profit.runner_trail_floor_gain_pct < 0.0:
+                raise ValueError("profit.runner_trail_floor_gain_pct must be >= 0")
+            if self.profit.runner_trail_sell_offset_pct < 0.0:
+                raise ValueError("profit.runner_trail_sell_offset_pct must be >= 0")
+        if self.profit.derisk_enabled:
+            if self.profit.derisk_ema_bars <= 0:
+                raise ValueError("profit.derisk_ema_bars must be > 0")
+            if self.profit.derisk_confirm_hours < 0.0:
+                raise ValueError("profit.derisk_confirm_hours must be >= 0")
+            if not (0.0 < self.profit.derisk_dd_trigger < 0.5):
+                raise ValueError("profit.derisk_dd_trigger must be in (0, 0.5)")
+            if not (0.0 <= self.profit.derisk_target_inv_util < 1.0):
+                raise ValueError("profit.derisk_target_inv_util must be in [0, 1)")
+            if not (0.0 <= self.profit.derisk_entry_buy_factor <= 1.0):
+                raise ValueError("profit.derisk_entry_buy_factor must be in [0, 1]")
+            if self.profit.derisk_max_lots_per_step < 1:
+                raise ValueError("profit.derisk_max_lots_per_step must be >= 1")
+            if self.profit.derisk_bounce_buffer_pct < 0.0:
+                raise ValueError("profit.derisk_bounce_buffer_pct must be >= 0")
+        if self.indicators.slow_vol_bars <= 1:
+            raise ValueError("indicators.slow_vol_bars must be > 1")
+        if self.grid.vol_scaled_depth_enabled:
+            if not (0.01 <= self.grid.vol_depth_min < self.grid.vol_depth_max <= 0.6):
+                raise ValueError("grid.vol_depth_min/max invalid")
+            if self.grid.vol_depth_mult <= 0.0:
+                raise ValueError("grid.vol_depth_mult must be > 0")
         if not (0 < self.fill_rate.c_min <= 1.0 <= self.fill_rate.c_max):
             raise ValueError("fill_rate requires c_min <= 1 <= c_max")
         if self.risk.warning_inventory_utilization > self.risk.high_risk_inventory_utilization:

@@ -51,12 +51,15 @@ class StrategyCore:
         ic = self.config.indicators
         self.atr = ATR(ic.atr_period)
         self.ewma = EWMAVolatility(ic.ewma_lambda)
+        slow_lam = 1.0 - 2.0 / (max(2, ic.slow_vol_bars) + 1.0)
+        self.slow_vol = EWMAVolatility(slow_lam)
         self.vol_pct = VolPercentile(ic.vol_percentile_window)
         self.ema_fast = EMA(ic.ema_fast)
         self.ema_slow = EMA(ic.ema_slow)
         self.adx = ADX(ic.adx_period)
         self.ref_ema = EMA(ic.reference_ema_period)
         self.trend_ema = EMA(max(1, self.config.grid.trend_ema_bars))
+        self.derisk_ema = EMA(max(1, self.config.profit.derisk_ema_bars))
         tf_min = self.config.indicators.timeframe_minutes
         self.anchor_band_emas: list[EMA] = [
             EMA(max(1, round(m / tf_min))) for m in self.config.grid.anchor_band_ema_minutes
@@ -103,6 +106,7 @@ class StrategyCore:
         self.last_atr: float | None = None
         self.last_atr_ratio: float | None = None
         self.last_sigma: float | None = None
+        self.last_sigma_daily_slow: float | None = None
         self.last_vol_pct: float | None = None
         self.last_adx: float | None = None
         self.last_slope: float | None = None
@@ -154,6 +158,14 @@ class StrategyCore:
         self._entry_cache_sizing_eq: Decimal | None = None
         self._entry_cache_inv_util: float | None = None
         self._entry_cache_s_guard: dict | None = None
+        # V8 状态：峰值权益、宏观逆势护栏强度、Maker 逆势降险状态与粘性挂单价
+        self._peak_equity: Decimal = self.config.initial_equity
+        self._bear_guard_severity: float = 0.0
+        self._derisk_active: bool = False
+        self._derisk_bear_hours: float = 0.0
+        self._derisk_last_eval_ts: datetime | None = None
+        self._derisk_lot_prices: dict[str, Decimal] = {}
+        self._last_derisk_fill_ts: datetime | None = None
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -215,6 +227,60 @@ class StrategyCore:
             return None
         return self._compute_ema_band_lower(self.last_close)
 
+    def _current_bear_dev(self, price_float: float) -> float:
+        ema_val = self.trend_ema.value
+        if ema_val is None or ema_val <= 0.0 or price_float <= 0.0:
+            return 0.0
+        if price_float >= ema_val:
+            return 0.0
+        return (ema_val - price_float) / ema_val
+
+    def _current_derisk_bear_dev(self, price_float: float) -> float:
+        ema_val = self.derisk_ema.value
+        if ema_val is None or ema_val <= 0.0 or price_float <= 0.0:
+            return 0.0
+        if price_float >= ema_val:
+            return 0.0
+        return (ema_val - price_float) / ema_val
+
+    def _effective_derisk_thresholds(self) -> tuple[float, float, float, float]:
+        """Return (dd_trigger, bear_dev_trigger, min_bear_dev, min_lot_drop)."""
+        pcfg = self.config.profit
+        if pcfg.derisk_vol_scaled and self.last_sigma_daily_slow and self.last_sigma_daily_slow > 0.0:
+            sd = self.last_sigma_daily_slow
+            dd_trig = max(pcfg.derisk_dd_min, min(pcfg.derisk_dd_max, pcfg.derisk_dd_sigma_mult * sd))
+            bear_trig = pcfg.derisk_bear_dev_z * sd
+            min_bear = pcfg.derisk_min_bear_z * sd
+            min_drop = pcfg.derisk_min_lot_drop_z * sd
+            return dd_trig, bear_trig, min_bear, min_drop
+        return (
+            pcfg.derisk_dd_trigger,
+            pcfg.derisk_bear_dev_trigger,
+            pcfg.derisk_min_bear_dev,
+            pcfg.derisk_min_lot_drop_pct,
+        )
+
+    def _current_port_dd(self) -> float:
+        if self._peak_equity <= 0 or self._equity >= self._peak_equity:
+            return 0.0
+        return float((self._peak_equity - self._equity) / self._peak_equity)
+
+    def _compute_bear_guard_severity(self, price_float: float) -> float:
+        gcfg = self.config.grid
+        if not gcfg.bear_guard_enabled:
+            return 0.0
+        bear_dev = self._current_bear_dev(price_float)
+        span_b = max(1e-9, gcfg.bear_guard_full_drop_pct - gcfg.bear_guard_start_drop_pct)
+        b_sev = max(0.0, min(1.0, (bear_dev - gcfg.bear_guard_start_drop_pct) / span_b))
+        dd_sev = 0.0
+        if gcfg.bear_guard_dd_start > 0.0:
+            port_dd = self._current_port_dd()
+            span_d = max(1e-9, gcfg.bear_guard_dd_full - gcfg.bear_guard_dd_start)
+            dd_sev = max(0.0, min(1.0, (port_dd - gcfg.bear_guard_dd_start) / span_d))
+        raw = max(b_sev, dd_sev)
+        # 量化到 0.05 台阶，防止每根 K 线微抖动破坏入口缓存或频繁改单
+        return round(raw * 20.0) / 20.0
+
     def _fill_timestamps(self, now: datetime) -> list[datetime]:
         cfg = self.config.fill_rate
         source = self._recent_entry_ts if cfg.count_fills == "entries" else self._recent_fill_ts
@@ -231,11 +297,13 @@ class StrategyCore:
 
         atr_val = self.atr.update(bar.high, bar.low, close)
         sigma = self.ewma.update(close)
+        slow_sigma_bar = self.slow_vol.update(close)
         self.ema_fast.update(close)
         self.ema_slow.update(close)
         adx_val = self.adx.update(bar.high, bar.low, close)
         ref_ema_val = self.ref_ema.update(close)
         self.trend_ema.update(close)
+        self.derisk_ema.update(close)
         for ema in self.anchor_band_emas:
             ema.update(close)
 
@@ -257,6 +325,9 @@ class StrategyCore:
         self.last_atr = atr_val
         self.last_atr_ratio = atr_ratio
         self.last_sigma = sigma
+        self.last_sigma_daily_slow = (
+            slow_sigma_bar * math.sqrt(self.bars_per_day) if slow_sigma_bar is not None else None
+        )
         self.last_vol_pct = vol_pct_val
         self.last_adx = adx_val
         self.last_slope = slope
@@ -285,7 +356,13 @@ class StrategyCore:
 
         self._last_eval_ts = ts_close
 
-        if self.config.grid.dynamic_stress_drawdown_enabled and sigma is not None:
+        if self.config.grid.vol_scaled_depth_enabled and self.last_sigma_daily_slow is not None:
+            gcfg = self.config.grid
+            raw_d = gcfg.vol_depth_mult * self.last_sigma_daily_slow
+            clamped_d = max(gcfg.vol_depth_min, min(gcfg.vol_depth_max, raw_d))
+            # 按 0.5% 台阶量化，7 日慢波动率天然平滑无日内抖动
+            self.effective_stress_drawdown = round(clamped_d * 200.0) / 200.0
+        elif self.config.grid.dynamic_stress_drawdown_enabled and sigma is not None:
             gcfg = self.config.grid
             sigma_daily = sigma * math.sqrt(self.bars_per_day)
             bear = (
@@ -302,6 +379,15 @@ class StrategyCore:
         # grid spacing (before fill-rate update)
         if atr_val is not None and atr_val > 0 and ref_float > 0:
             sigma_long = (sigma or 0.0) * math.sqrt(self.bars_per_day)
+            if (
+                self.config.grid.slow_vol_spacing_mult > 0.0
+                and self.last_sigma_daily_slow is not None
+                and self.config.grid.c_long > 0.0
+            ):
+                sigma_long = max(
+                    sigma_long,
+                    (self.config.grid.slow_vol_spacing_mult / self.config.grid.c_long) * self.last_sigma_daily_slow,
+                )
             avg_spread = self.avg_spread(ts_close)
             delta, delta_base, delta_min, delta_max = compute_delta(
                 atr=atr_val,
@@ -410,6 +496,14 @@ class StrategyCore:
                 if grid_cfg.inv_spacing_mult > 0
                 else 1.0
             )
+            if grid_cfg.bear_guard_enabled:
+                self._bear_guard_severity = self._compute_bear_guard_severity(close)
+                if self._bear_guard_severity > 0.0 and grid_cfg.bear_guard_max_spacing_mult > 1.0:
+                    inv_spacing_factor *= (
+                        1.0 + (grid_cfg.bear_guard_max_spacing_mult - 1.0) * self._bear_guard_severity
+                    )
+            else:
+                self._bear_guard_severity = 0.0
             is_weekend = ts_close.weekday() >= 5
             wk_factor = (
                 grid_cfg.weekend_spacing_mult
@@ -527,7 +621,10 @@ class StrategyCore:
                 )
                 detached_any = False
                 # 1) 高位套牢单迁入冻结解套池
-                above_thresh = target * (Decimal("1") + to_decimal(gcfg.detach_above_pct))
+                eff_detach_pct = gcfg.detach_above_pct
+                if gcfg.detach_above_sigma_mult > 0.0 and self.last_sigma_daily_slow:
+                    eff_detach_pct = max(0.03, min(0.25, gcfg.detach_above_sigma_mult * self.last_sigma_daily_slow))
+                above_thresh = target * (Decimal("1") + to_decimal(eff_detach_pct))
                 for lot in open_lots:
                     if lot.is_runner or lot.is_detached:
                         continue
@@ -810,8 +907,98 @@ class StrategyCore:
         lots = self.ledger.lots
         atr_dec: Decimal | None = None
         sd = self.config.sell_delay
+        pcfg = self.config.profit
+        tick = self.config.instrument.tick_size
+        bar_hi_dec = to_decimal(high) if high is not None else price_dec
+        in_bear_trend = (
+            self.trend_ema.value is not None and price < float(self.trend_ema.value)
+        )
         for lot_id in list(open_ids):
             lot = lots[lot_id]
+            # V8 Runner 独立 Maker 追踪止盈状态机
+            if lot.is_runner and pcfg.runner_trail_enabled:
+                sd_slow = self.last_sigma_daily_slow if (pcfg.runner_vol_scaled and self.last_sigma_daily_slow) else None
+                eff_floor_g = (
+                    pcfg.runner_trail_floor_sigma_mult * sd_slow
+                    if sd_slow is not None
+                    else pcfg.runner_trail_floor_gain_pct
+                )
+                floor_px = quantize_up(
+                    lot.entry_price * (Decimal("1") + to_decimal(eff_floor_g)),
+                    tick,
+                )
+                sell_off = Decimal("1") + to_decimal(pcfg.runner_trail_sell_offset_pct)
+                if lot.tp_state is TPState.UNQUALIFIED:
+                    if (
+                        pcfg.runner_trail_bear_exit_gain_pct is not None
+                        and in_bear_trend
+                        and price_dec >= lot.entry_price * (Decimal("1") + to_decimal(pcfg.runner_trail_bear_exit_gain_pct))
+                    ):
+                        lot.tp_state = TPState.ACTIVE
+                        lot.sell_price = max(floor_px, quantize_up(price_dec * sell_off, tick))
+                        lot.high_water = None
+                        lot.wait_started_ts = None
+                        self._tp_state_version += 1
+                        self._event(
+                            ts,
+                            "runner_trail_active",
+                            {"lot_id": lot.lot_id, "sell_price": str(lot.sell_price), "reason": "bear_exit"},
+                        )
+                    elif bar_hi_dec >= lot.target_price:
+                        lot.tp_state = TPState.WAIT_PULLBACK
+                        lot.high_water = bar_hi_dec
+                        lot.wait_started_ts = ts
+                        self._event(
+                            ts,
+                            "runner_trail_arm",
+                            {"lot_id": lot.lot_id, "high_water": str(bar_hi_dec), "target": str(lot.target_price)},
+                        )
+                elif lot.tp_state is TPState.WAIT_PULLBACK:
+                    if lot.high_water is None or bar_hi_dec > lot.high_water:
+                        lot.high_water = bar_hi_dec
+                    retrace_pct = (
+                        pcfg.runner_trail_retrace_sigma_mult * sd_slow
+                        if sd_slow is not None
+                        else pcfg.runner_trail_retrace_pct
+                    )
+                    if pcfg.runner_trail_atr_mult > 0.0 and self.last_atr and float(lot.high_water) > 0.0:
+                        retrace_pct = max(
+                            retrace_pct,
+                            pcfg.runner_trail_atr_mult * float(self.last_atr) / float(lot.high_water),
+                        )
+                    trail_trigger = lot.high_water * (Decimal("1") - to_decimal(retrace_pct))
+                    hit_cap = (
+                        pcfg.runner_trail_max_gain_pct is not None
+                        and price_dec >= lot.entry_price * (Decimal("1") + to_decimal(pcfg.runner_trail_max_gain_pct))
+                    )
+                    hit_bear_exit = (
+                        pcfg.runner_trail_bear_exit_gain_pct is not None
+                        and in_bear_trend
+                        and price_dec >= lot.entry_price * (Decimal("1") + to_decimal(pcfg.runner_trail_bear_exit_gain_pct))
+                    )
+                    if price_dec <= trail_trigger or hit_cap or hit_bear_exit or price_dec < floor_px:
+                        reason = (
+                            "max_gain"
+                            if hit_cap
+                            else ("bear_exit" if hit_bear_exit else ("floor" if price_dec < floor_px else "trail_retrace"))
+                        )
+                        lot.tp_state = TPState.ACTIVE
+                        lot.sell_price = max(floor_px, quantize_up(price_dec * sell_off, tick))
+                        lot.high_water = None
+                        lot.wait_started_ts = None
+                        self._tp_state_version += 1
+                        self._event(
+                            ts,
+                            "runner_trail_active",
+                            {"lot_id": lot.lot_id, "sell_price": str(lot.sell_price), "reason": reason},
+                        )
+                elif lot.tp_state is TPState.ACTIVE and lot.sell_price is not None:
+                    # 仍处于利润区但尚未成交时，按最小改单阈值温和下移 Maker 卖价，防止挂单高悬错失落袋
+                    cand = max(floor_px, quantize_up(price_dec * sell_off, tick))
+                    if cand < lot.sell_price and float((lot.sell_price - cand) / lot.sell_price) >= 0.002:
+                        lot.sell_price = cand
+                        self._tp_state_version += 1
+                continue
             if lot.tp_state is TPState.UNQUALIFIED:
                 if price_dec >= lot.target_price:
                     if sd.enabled and self.current_regime is Regime.UP_TREND and self._fast_rise():
@@ -900,21 +1087,51 @@ class StrategyCore:
             if (
                 profit_cfg.runner_enabled
                 and fill.level is not None
-                and profit_cfg.runner_level_mod > 0
-                and fill.level % profit_cfg.runner_level_mod == 0
                 and fill.price > 0
                 and self.anchor_price is not None
                 and self.anchor_price > 0
             ):
+                in_bull = (
+                    self.trend_ema.value is not None
+                    and float(fill.price) >= float(self.trend_ema.value)
+                )
+                eff_mod = (
+                    profit_cfg.runner_bull_level_mod
+                    if (in_bull and profit_cfg.runner_bull_level_mod is not None)
+                    else profit_cfg.runner_level_mod
+                )
+                sd_slow = self.last_sigma_daily_slow if (profit_cfg.runner_vol_scaled and self.last_sigma_daily_slow) else None
+                base_min_drop = (
+                    profit_cfg.runner_min_drop_sigma_mult * sd_slow
+                    if sd_slow is not None
+                    else profit_cfg.runner_min_drop_pct
+                )
+                eff_min_drop = (
+                    profit_cfg.runner_bull_min_drop_pct
+                    if (in_bull and profit_cfg.runner_bull_min_drop_pct is not None)
+                    else base_min_drop
+                )
+                eff_runner_cap = (
+                    profit_cfg.runner_bear_max_budget_frac
+                    if (not in_bull and self.trend_ema.value is not None and profit_cfg.runner_bear_max_budget_frac is not None)
+                    else profit_cfg.runner_max_budget_frac
+                )
                 drop_from_anchor = float((self.anchor_price - fill.price) / self.anchor_price)
-                if drop_from_anchor >= profit_cfg.runner_min_drop_pct:
+                if eff_mod > 0 and fill.level % eff_mod == 0 and drop_from_anchor >= eff_min_drop and eff_runner_cap > 0.0:
                     open_runners = [l for l in self.ledger.open_lots() if l.is_runner]
                     runner_notional = sum((l.remaining_qty * l.entry_price for l in open_runners), Decimal("0"))
                     budget = self._equity * to_decimal(self.config.grid.w_grid_max)
-                    max_runner_notional = budget * to_decimal(profit_cfg.runner_max_budget_frac)
+                    max_runner_notional = budget * to_decimal(eff_runner_cap)
                     if runner_notional + fill.price * fill.qty <= max_runner_notional:
                         is_runner = True
-                        if profit_cfg.runner_target_mode == "anchor_plus_ladder":
+                        if profit_cfg.runner_trail_enabled:
+                            act_pct = (
+                                profit_cfg.runner_trail_activate_sigma_mult * sd_slow
+                                if sd_slow is not None
+                                else profit_cfg.runner_trail_activate_pct
+                            )
+                            runner_g = to_decimal(act_pct)
+                        elif profit_cfg.runner_target_mode == "anchor_plus_ladder":
                             step_idx = len(open_runners)
                             above_pct = min(
                                 profit_cfg.runner_tp_max_above_anchor_pct,
@@ -923,7 +1140,12 @@ class StrategyCore:
                             desired_exit = self.anchor_price * (Decimal("1") + to_decimal(above_pct))
                             runner_g = (desired_exit - fill.price) / fill.price
                         else:
-                            runner_g = to_decimal(profit_cfg.runner_gain_pct)
+                            gain_pct = (
+                                profit_cfg.runner_gain_sigma_mult * sd_slow
+                                if sd_slow is not None
+                                else profit_cfg.runner_gain_pct
+                            )
+                            runner_g = to_decimal(gain_pct)
                         g_rate = max(g_min, runner_g)
                         self._event(
                             fill.ts,
@@ -934,6 +1156,7 @@ class StrategyCore:
                                 "anchor": str(self.anchor_price),
                                 "g_rate": str(g_rate.quantize(Decimal("0.000001"))),
                                 "open_runners": len(open_runners) + 1,
+                                "trail": profit_cfg.runner_trail_enabled,
                             },
                         )
 
@@ -961,7 +1184,7 @@ class StrategyCore:
             self._recent_fill_ts.append(fill.ts)
             self._recent_entry_ts.append(fill.ts)
             self.vip.record_fill(fill.ts, fill.price * fill.qty, fill.fee)
-            if not self.config.sell_delay.enabled:
+            if not self.config.sell_delay.enabled and not (lot.is_runner and profit_cfg.runner_trail_enabled):
                 # 不延迟卖出：成交后立刻挂目标价卖单（post-only，卖价不低于成交价）
                 lot.tp_state = TPState.ACTIVE
                 lot.sell_price = max(lot.target_price, quantize_up(fill.price, tick))
@@ -1001,6 +1224,14 @@ class StrategyCore:
                     self._shave_pool = max(Decimal("0"), self._shave_pool + delta_realized)
             self._recent_fill_ts.append(fill.ts)
             self.vip.record_fill(fill.ts, fill.price * fill.qty, fill.fee)
+            if fill.lot_id in self._derisk_lot_prices:
+                self._derisk_lot_prices.pop(fill.lot_id, None)
+                self._last_derisk_fill_ts = fill.ts
+                self._event(
+                    fill.ts,
+                    "derisk_lot_trimmed",
+                    {"lot_id": lot.lot_id, "exit_price": str(fill.price), "realized_pnl": str(delta_realized)},
+                )
             if lot.remaining_qty <= 0:
                 self._lot_funding.pop(lot.lot_id, None)
                 self._closed_lot_history.append((lot.realized_pnl, lot.entry_notional))
@@ -1043,10 +1274,76 @@ class StrategyCore:
         ts: datetime | None = None,
     ) -> RiskEvaluation:
         self._equity = account.equity
+        if account.equity > self._peak_equity:
+            self._peak_equity = account.equity
         self._position_qty = account.position_qty
         self._avg_entry_price = account.avg_entry_price
         self._open_buy_qty = account.open_buy_qty
         self._open_buy_notional = account.open_buy_notional
+
+        mark_f = float(self.last_close or account.mark_price)
+        if self.config.grid.bear_guard_enabled and mark_f > 0.0:
+            self._bear_guard_severity = self._compute_bear_guard_severity(mark_f)
+        else:
+            self._bear_guard_severity = 0.0
+
+        pcfg = self.config.profit
+        if pcfg.derisk_enabled and mark_f > 0.0:
+            inv_u = self._inventory_utilization(self.last_close or account.mark_price)
+            bear_d = self._current_derisk_bear_dev(mark_f)
+            port_dd = self._current_port_dd()
+            dd_trig, bear_trig, min_bear, _ = self._effective_derisk_thresholds()
+            eval_ts = ts or self._last_eval_ts or datetime.utcnow()
+            if self._derisk_last_eval_ts is not None:
+                dt_h = max(0.0, min(1.0, (eval_ts - self._derisk_last_eval_ts).total_seconds() / 3600.0))
+            else:
+                dt_h = 0.0
+            self._derisk_last_eval_ts = eval_ts
+            if bear_d >= min_bear:
+                cap_h = max(pcfg.derisk_confirm_hours * 1.5, 48.0)
+                self._derisk_bear_hours = min(cap_h, self._derisk_bear_hours + dt_h)
+            else:
+                self._derisk_bear_hours = max(0.0, self._derisk_bear_hours - 2.0 * dt_h)
+
+            if not self._derisk_active:
+                trig = (
+                    port_dd >= dd_trig
+                    or (inv_u >= pcfg.derisk_high_inv_trigger and bear_d >= bear_trig)
+                )
+                if (
+                    trig
+                    and bear_d >= min_bear
+                    and inv_u > pcfg.derisk_target_inv_util
+                    and self._derisk_bear_hours >= pcfg.derisk_confirm_hours
+                ):
+                    self._derisk_active = True
+                    self._event(
+                        eval_ts,
+                        "derisk_enter",
+                        {
+                            "port_dd": round(port_dd, 4),
+                            "inv_util": round(inv_u, 4),
+                            "bear_dev": round(bear_d, 4),
+                            "bear_h": round(self._derisk_bear_hours, 2),
+                            "dd_trig": round(dd_trig, 4),
+                            "min_bear": round(min_bear, 4),
+                        },
+                    )
+            else:
+                if inv_u <= pcfg.derisk_target_inv_util or bear_d < min_bear * 0.5:
+                    self._derisk_active = False
+                    self._derisk_lot_prices.clear()
+                    self._event(
+                        eval_ts,
+                        "derisk_exit",
+                        {"port_dd": round(port_dd, 4), "inv_util": round(inv_u, 4), "bear_dev": round(bear_d, 4)},
+                    )
+        else:
+            self._derisk_active = False
+            self._derisk_bear_hours = 0.0
+            self._derisk_last_eval_ts = None
+            if self._derisk_lot_prices:
+                self._derisk_lot_prices.clear()
 
         grid_bottom = Decimal("0")
         gcfg = self.config.grid
@@ -1120,8 +1417,15 @@ class StrategyCore:
                     if float(detached_notional / budget_ref) > gcfg.detach_pool_throttle_util:
                         detach_throttle_factor = gcfg.detach_pool_throttle_mult
             eff_buy_factor = buy_factor * detach_throttle_factor
-            need_inv = gcfg.inventory_decay or ecfg.skew_enabled
+            need_inv = gcfg.inventory_decay or ecfg.skew_enabled or gcfg.bear_guard_enabled
             inv_util = self._inventory_utilization(self.last_ref_price) if need_inv else 0.0
+            if gcfg.bear_guard_enabled and self._bear_guard_severity > 0.0:
+                bg_scale = 1.0 - self._bear_guard_severity * (1.0 - gcfg.bear_guard_min_buy_factor)
+                eff_buy_factor *= bg_scale
+                if inv_util >= gcfg.bear_guard_soft_inv_cap:
+                    eff_buy_factor *= gcfg.bear_guard_cap_buy_factor
+            if self._derisk_active:
+                eff_buy_factor = min(eff_buy_factor, pcfg.derisk_entry_buy_factor)
             sizing_delta = (
                 max(self.delta_base, self.delta_min)
                 if (gcfg.sizing_uses_base_delta and self.delta_base > 0)
@@ -1336,6 +1640,15 @@ class StrategyCore:
             and now_ts is not None
             and self.current_regime is not Regime.UP_TREND
         )
+        derisk_cd_ok = (
+            self._derisk_active
+            and now_ts is not None
+            and (
+                pcfg.derisk_cooldown_minutes <= 0
+                or self._last_derisk_fill_ts is None
+                or (now_ts - self._last_derisk_fill_ts) >= timedelta(minutes=pcfg.derisk_cooldown_minutes)
+            )
+        )
         exit_inv = (
             self._inventory_utilization(self.last_ref_price or self.last_close or Decimal("0"))
             if pcfg.basket_recycle_mode != "off"
@@ -1347,6 +1660,7 @@ class StrategyCore:
             self.current_regime,
             exit_inv,
             shave_possible,
+            derisk_cd_ok,
             pcfg.age_decay_tp_enabled,
             pcfg.age_decay_apply_to_runners,
             pcfg.age_decay_start_hours,
@@ -1365,7 +1679,7 @@ class StrategyCore:
             ecfg.tp_priority,
             ecfg.tp_aggregate_enabled,
         )
-        if not shave_possible:
+        if not shave_possible and not derisk_cd_ok:
             exit_hit = (
                 exit_key == self._exit_cache_key
                 and not self._exit_cache_any_floored
@@ -1388,10 +1702,58 @@ class StrategyCore:
                 return entry_intents + self._exit_cache_intents
 
         recomputed = True
+        all_open_lots = self.ledger.open_lots()
+        derisk_overrides: dict[str, Decimal] = {}
+        if derisk_cd_ok:
+            ref_cmp = self.last_close or self.last_ref_price
+            if ref_cmp is not None and ref_cmp > 0:
+                _, _, _, eff_min_lot_drop = self._effective_derisk_thresholds()
+                dr_cands = [
+                    l
+                    for l in all_open_lots
+                    if l.remaining_qty > 0
+                    and (pcfg.derisk_include_runners or not l.is_runner)
+                    and l.entry_price > ref_cmp
+                    and float((l.entry_price - ref_cmp) / l.entry_price) >= eff_min_lot_drop
+                ]
+                dr_cands.sort(key=lambda l: (-l.entry_price, l.entry_time, l.lot_id))
+                chosen = dr_cands[: pcfg.derisk_max_lots_per_step]
+                chosen_ids = {l.lot_id for l in chosen}
+                # 清理不再被选中的历史粘性价
+                for stale_id in list(self._derisk_lot_prices):
+                    if stale_id not in chosen_ids:
+                        self._derisk_lot_prices.pop(stale_id, None)
+                bounce_px = quantize_up(
+                    ref_cmp * (Decimal("1") + to_decimal(pcfg.derisk_bounce_buffer_pct)),
+                    tick,
+                )
+                for lot in chosen:
+                    prev_px = self._derisk_lot_prices.get(lot.lot_id)
+                    if prev_px is None:
+                        ask_px = bounce_px
+                    elif market_floor is not None and prev_px < market_floor:
+                        ask_px = max(bounce_px, market_floor)
+                    elif bounce_px < prev_px and float((prev_px - bounce_px) / prev_px) >= pcfg.derisk_reprice_min_pct:
+                        ask_px = bounce_px
+                    else:
+                        ask_px = prev_px
+                    # 不高于原本正常止盈价
+                    orig_px = lot.sell_price or lot.target_price
+                    if orig_px > 0 and ask_px > orig_px:
+                        ask_px = orig_px
+                    self._derisk_lot_prices[lot.lot_id] = ask_px
+                    derisk_overrides[lot.lot_id] = ask_px
+        elif self._derisk_lot_prices:
+            self._derisk_lot_prices.clear()
+
         open_active = [
             lot
-            for lot in self.ledger.open_lots()
-            if lot.tp_state is TPState.ACTIVE and lot.sell_price is not None and lot.remaining_qty > 0
+            for lot in all_open_lots
+            if lot.remaining_qty > 0
+            and (
+                (lot.tp_state is TPState.ACTIVE and lot.sell_price is not None)
+                or lot.lot_id in derisk_overrides
+            )
         ]
         shave_lot_id: str | None = None
         shave_sell_px: Decimal | None = None
@@ -1428,6 +1790,26 @@ class StrategyCore:
         det_age_start_h = pcfg.detached_age_decay_start_hours
         det_age_start_next_step = math.floor(det_age_start_h) + 1
         for lot in open_active:
+            if lot.lot_id in derisk_overrides:
+                price = derisk_overrides[lot.lot_id]
+                if min_raw_px is None or price < min_raw_px:
+                    min_raw_px = price
+                if market_floor is not None and price < market_floor:
+                    price = market_floor
+                    any_floored = True
+                candidates.append(
+                    (
+                        lot,
+                        OrderIntent(
+                            kind=OrderKind.EXIT,
+                            side=Side.SELL,
+                            price=price,
+                            qty=lot.remaining_qty,
+                            lot_id=lot.lot_id,
+                        ),
+                    )
+                )
+                continue
             price = lot.sell_price
             assert price is not None
             fund_acc = (
@@ -1497,19 +1879,19 @@ class StrategyCore:
                     ),
                 )
             )
-        selected_input = self._apply_basket_recycle(candidates, market_floor)
+        selected_input = self._apply_basket_recycle(candidates, market_floor, exclude_ids=set(derisk_overrides))
         selected = self._select_exit_slots(selected_input)
         if ecfg.tp_aggregate_enabled and len(selected) > 1:
             selected = self._aggregate_exits(selected)
         exit_intents = [intent for _, intent in selected]
 
-        if not shave_possible and pcfg.basket_recycle_mode == "off":
+        if not shave_possible and not derisk_cd_ok and pcfg.basket_recycle_mode == "off":
             self._exit_cache_key = exit_key
             self._exit_cache_any_floored = any_floored
             self._exit_cache_min_raw_px = min_raw_px
             self._exit_cache_next_age_ts = next_age_ts
             self._exit_cache_intents = exit_intents
-        elif not shave_possible:
+        elif not shave_possible and not derisk_cd_ok:
             # basket_recycle 内部也可能受 market_floor 影响，保守检查 any_floored / min_raw_px
             self._exit_cache_key = exit_key
             self._exit_cache_any_floored = True
@@ -1562,6 +1944,7 @@ class StrategyCore:
         self,
         candidates: list[tuple[Lot, OrderIntent]],
         market_floor: Decimal | None,
+        exclude_ids: set[str] | None = None,
     ) -> list[tuple[Lot, OrderIntent]]:
         """V3 零亏损均价合单止盈回收：高库存时将低位便宜 Lot 与高位被套 Lot 按加权成本 + 正利润合并挂 post-only 止盈。"""
         pcfg = self.config.profit
@@ -1573,8 +1956,9 @@ class StrategyCore:
         if inv_util < pcfg.basket_start_util:
             return candidates
 
-        runner_pairs = [p for p in candidates if p[0].is_runner]
-        normal_pairs = [p for p in candidates if not p[0].is_runner]
+        excl = exclude_ids or ()
+        runner_pairs = [p for p in candidates if p[0].is_runner or p[0].lot_id in excl]
+        normal_pairs = [p for p in candidates if not p[0].is_runner and p[0].lot_id not in excl]
         if len(normal_pairs) < max(2, pcfg.basket_min_lots):
             return candidates
 
