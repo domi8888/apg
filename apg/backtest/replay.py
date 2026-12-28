@@ -55,6 +55,8 @@ class BacktestConfig:
     max_bar_volume_share: float = 0.0
     # True 时在 _sync_orders 中执行 min_modify_interval_sec 改单冷却校验，对齐实盘限频行为
     enforce_modify_cooldown: bool = True
+    # True 时在每根 1m 向下腿按 bar.low 执行真实全仓强平（权益 <= 维持保证金时强制清零并中止回放）
+    simulate_liquidation: bool = False
 
 
 @dataclass(slots=True)
@@ -108,9 +110,17 @@ class ReplayResult:
     bars_processed: int = 0
     trading_bars: int = 0
     max_drawdown_1m: float = 0.0
+    max_drawdown_intrabar_low_1m: float = 0.0
     avg_exposure_1m: float = 0.0
     max_exposure_1m: float = 0.0
     end_exposure_1m: float = 0.0
+    liquidated: bool = False
+    liquidated_ts: datetime | None = None
+    liquidation_price_at_event: float | None = None
+    min_cross_liq_buffer_pct: float | None = None
+    isolated_liq_breached: bool = False
+    isolated_liq_first_ts: datetime | None = None
+    min_isolated_liq_buffer_pct: float | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
 
@@ -394,7 +404,13 @@ def run_backtest(
     funding_events = sorted(bt.funding or [], key=lambda x: x[0])
     funding_idx = 0
     peak_eq_f = float(config.initial_equity)
+    init_eq_f = float(config.initial_equity)
+    mmr_f = float(config.instrument.maintenance_margin_rate)
+    leverage_i = int(config.instrument.leverage)
     mdd_1m_f = 0.0
+    mdd_low_1m_f = 0.0
+    min_cross_buf: float | None = None
+    min_iso_buf: float | None = None
     exp_sum_f = 0.0
     max_exp_f = 0.0
     end_exp_f = 0.0
@@ -644,12 +660,109 @@ def run_backtest(
                 for lid in lids:
                     sold_lots.add(lid)
 
+        def check_intrabar_low() -> bool:
+            """Evaluate intrabar bar.low drawdown and cross/isolated liquidation risk.
+
+            Must run right after ``buy_leg`` (the downward leg to ``bar.low``) so a
+            flash crash is evaluated before any upward-leg exit can rescue it.
+            Returns True iff ``bt.simulate_liquidation`` triggered account wipeout.
+            """
+            nonlocal mdd_low_1m_f, min_cross_buf, min_iso_buf, mdd_1m_f, end_exp_f
+            if not ledger._open_ids:
+                return False
+            lv = ledger._version
+            if acct_cache[0] == lv:
+                qty_d, cost_d, fee_d, avg_d, iso_liq_d = acct_cache[1]
+            else:
+                qty_d = Decimal("0")
+                cost_d = Decimal("0")
+                fee_d = Decimal("0")
+                lots_map = ledger.lots
+                for lot_id in ledger._open_ids:
+                    lot = lots_map[lot_id]
+                    qty_d += lot.remaining_qty
+                    cost_d += lot.remaining_qty * lot.entry_price
+                    fee_d += lot.entry_fee
+                avg_d = (cost_d / qty_d) if qty_d > 0 else Decimal("0")
+                iso_liq_d = (
+                    isolated_long_liquidation_price(avg_d, leverage_i, config.instrument.maintenance_margin_rate)
+                    if qty_d > 0
+                    else None
+                )
+                acct_cache[0] = lv
+                acct_cache[1] = (qty_d, cost_d, fee_d, avg_d, iso_liq_d)
+
+            qty_f = float(qty_d)
+            if qty_f <= 0.0:
+                return False
+            low_f = float(bar.low)
+            eq_low_f = (
+                init_eq_f
+                + float(ledger._realized)
+                + (qty_f * low_f - float(cost_d) - float(fee_d))
+                - float(result.funding_paid)
+            )
+            if peak_eq_f > 0.0:
+                dd_low = (peak_eq_f - eq_low_f) / peak_eq_f
+                if dd_low > mdd_low_1m_f:
+                    mdd_low_1m_f = dd_low
+
+            mm_low = qty_f * low_f * mmr_f
+            if low_f > 0.0 and mmr_f < 1.0:
+                cross_liq_px = (qty_f * low_f - eq_low_f) / (qty_f * (1.0 - mmr_f))
+                cross_buf = (low_f - max(0.0, cross_liq_px)) / low_f
+                if min_cross_buf is None or cross_buf < min_cross_buf:
+                    min_cross_buf = cross_buf
+            else:
+                cross_liq_px = low_f
+
+            if iso_liq_d is not None and low_f > 0.0:
+                iso_liq_f = float(iso_liq_d)
+                if iso_liq_f > 0.0:
+                    iso_buf = (low_f - iso_liq_f) / low_f
+                    if min_iso_buf is None or iso_buf < min_iso_buf:
+                        min_iso_buf = iso_buf
+                    if low_f <= iso_liq_f and not result.isolated_liq_breached:
+                        result.isolated_liq_breached = True
+                        result.isolated_liq_first_ts = bar_close
+
+            if bt.simulate_liquidation and eq_low_f <= mm_low:
+                result.liquidated = True
+                result.liquidated_ts = bar_close
+                result.liquidation_price_at_event = max(0.0, cross_liq_px)
+                for oid in list(book.orders):
+                    book.cancel(oid)
+                    result.orders_canceled += 1
+                result.events.append(
+                    (
+                        bar_close,
+                        "liquidation",
+                        {
+                            "bar_low": low_f,
+                            "equity_at_low": eq_low_f,
+                            "maint_margin": mm_low,
+                            "cross_liq_price": max(0.0, cross_liq_px),
+                            "position_qty": qty_f,
+                        },
+                    )
+                )
+                mdd_1m_f = 1.0
+                mdd_low_1m_f = max(mdd_low_1m_f, 1.0)
+                end_exp_f = 0.0
+                result.ended_at = bar_close
+                return True
+            return False
+
         if c >= o:
             buy_leg()
+            if check_intrabar_low():
+                break
             sell_leg()
         else:
             sell_leg()
             buy_leg()
+            if check_intrabar_low():
+                break
 
         # ---- 1b. funding settlement (long pays when rate > 0)
         while funding_idx < len(funding_events) and funding_events[funding_idx][0] <= bar_close:
@@ -735,14 +848,20 @@ def run_backtest(
     result.bars_processed = bar_index
     result.trading_bars = t_bars
     result.max_drawdown_1m = mdd_1m_f
+    result.max_drawdown_intrabar_low_1m = max(mdd_1m_f, mdd_low_1m_f)
     result.avg_exposure_1m = (exp_sum_f / t_bars) if t_bars > 0 else 0.0
     result.max_exposure_1m = max_exp_f
     result.end_exposure_1m = end_exp_f
-    result.final_equity = (
-        ledger.equity(config.initial_equity, last_close) - result.funding_paid
-        if bar_index > 0
-        else config.initial_equity
-    )
+    result.min_cross_liq_buffer_pct = min_cross_buf
+    result.min_isolated_liq_buffer_pct = min_iso_buf
+    if result.liquidated:
+        result.final_equity = Decimal("0")
+    else:
+        result.final_equity = (
+            ledger.equity(config.initial_equity, last_close) - result.funding_paid
+            if bar_index > 0
+            else config.initial_equity
+        )
     return result
 
 

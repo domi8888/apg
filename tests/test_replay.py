@@ -391,3 +391,65 @@ def test_s_interval_cache_bounds_and_invalidations():
         _out_s_guard=out_guard,
     )
     assert out_guard.get("valid") is False
+
+
+def test_intrabar_low_mdd_and_liquidation_simulation():
+    # Synthetic flash crash wick: price drops sharply intrabar (low=55) then bounces to close=94.
+    # Close-only MDD misses the wick; intrabar-low MDD catches it and 3x simulate_liquidation triggers wipeout.
+    cfg = _cfg()
+    cfg.initial_equity = Decimal("1000")
+    cfg.instrument.leverage = 3
+    cfg.instrument.maintenance_margin_rate = Decimal("0.005")
+    cfg.instrument.min_notional = Decimal("1")
+    cfg.grid.w_grid_max = 3.0
+    cfg.grid.fixed_delta_pct = 0.005
+    cfg.grid.stress_drawdown = 0.05
+    cfg.grid.grid_bottom_drawdown = 0.15
+    cfg.grid.first_level_offset_pct = 0.0
+    cfg.grid.anchor_policy = "fixed"
+    cfg.grid.fixed_anchor_price = Decimal("100")
+    cfg.execution.fast_move_guard = False
+    cfg.risk.full_fill_liq_buffer_atr = -100.0
+    cfg.risk.high_risk_vol_percentile = 1.01
+    cfg.risk.warning_vol_percentile = 1.01
+
+    bars = _warmup_bars(90, base=100.0)
+    trade_start = T0 + timedelta(minutes=90)
+    # Bar 90 places grid orders; bars 91..95 step down smoothly to accumulate near-3x inventory
+    for i in range(6):
+        px = 100.0 - i * 1.2
+        bars.append(
+            Bar(ts=trade_start + timedelta(minutes=i), open=px, high=px + 0.1, low=px - 1.5, close=px - 1.2, volume=1000.0)
+        )
+    # Bar 96: flash crash wick down to 45 then closes back at 94 (c >= o -> buy_leg -> check_intrabar_low -> sell_leg)
+    bars.append(
+        Bar(ts=trade_start + timedelta(minutes=6), open=92.8, high=96.0, low=45.0, close=94.0, volume=5000.0)
+    )
+    # Bar 97: recovery
+    bars.append(
+        Bar(ts=trade_start + timedelta(minutes=7), open=94.0, high=102.0, low=93.5, close=101.0, volume=1000.0)
+    )
+
+    # Without liquidation simulation: replay survives wick, but intrabar-low MDD >> close MDD & isolated breach recorded
+    res_no_liq = run_backtest(
+        bars,
+        cfg,
+        BacktestConfig(trade_start_ts=trade_start, record_snapshots=False, simulate_liquidation=False),
+    )
+    assert len(res_no_liq.fills) > 0
+    assert res_no_liq.liquidated is False
+    assert res_no_liq.max_drawdown_intrabar_low_1m > res_no_liq.max_drawdown_1m + 0.2
+    assert res_no_liq.isolated_liq_breached is True
+    assert res_no_liq.min_cross_liq_buffer_pct is not None and res_no_liq.min_cross_liq_buffer_pct < 0.0
+
+    # With simulate_liquidation=True: flash crash wick wipes equity to 0 and halts before recovery bar
+    res_liq = run_backtest(
+        bars,
+        cfg,
+        BacktestConfig(trade_start_ts=trade_start, record_snapshots=False, simulate_liquidation=True),
+    )
+    assert res_liq.liquidated is True
+    assert res_liq.final_equity == Decimal("0")
+    assert res_liq.max_drawdown_1m == 1.0
+    assert res_liq.liquidated_ts == trade_start + timedelta(minutes=7)
+    assert any(ev == "liquidation" for _, ev, _ in res_liq.events)
