@@ -591,6 +591,58 @@ def test_pending_submit_self_heals_from_cache_and_ttl(tmp_path: Path):
         strat.on_dispose()
 
 
+def test_stale_order_accepted_after_cancel_does_not_overwrite_store(tmp_path: Path):
+    """Delayed/duplicate OrderAccepted for an already closed order must not resurrect local status."""
+    strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)
+    coid = "O-STALE-ACCEPT-1"
+    t0 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    strat.store.upsert_order(
+        {
+            "client_order_id": coid,
+            "strategy_id": "test",
+            "symbol": "BTCUSDC-PERP.BINANCE",
+            "order_id": "V-1",
+            "side": "BUY",
+            "kind": "ENTRY",
+            "order_type": "LIMIT",
+            "price": "45000.0",
+            "quantity": "0.002",
+            "filled_quantity": "0",
+            "status": "ACCEPTED",
+            "created_at": t0,
+            "updated_at": t0,
+        }
+    )
+    strat.store.commit()
+
+    class _ClosedOrderCache:
+        def order(self, _coid):
+            return SimpleNamespace(filled_qty=Decimal("0"), is_closed=True, tags=None)
+
+    orig_cache = type(strat).cache
+    try:
+        type(strat).cache = property(lambda _self: _ClosedOrderCache())
+        ts_ns = int((t0 + timedelta(seconds=10)).timestamp() * 1_000_000_000)
+        strat.on_order_canceled(
+            SimpleNamespace(client_order_id=SimpleNamespace(value=coid), ts_event=ts_ns)
+        )
+        rows = {r["client_order_id"]: r for r in strat.store.load_orders()}
+        assert rows[coid]["status"] == "CANCELED"
+        # Stale OrderAccepted with old ts arrives after cancel confirmation
+        strat.on_order_accepted(
+            SimpleNamespace(
+                client_order_id=SimpleNamespace(value=coid),
+                venue_order_id=SimpleNamespace(value="V-1"),
+                ts_event=ts_ns - 10_000_000_000,
+            )
+        )
+        rows = {r["client_order_id"]: r for r in strat.store.load_orders()}
+        assert rows[coid]["status"] == "CANCELED"
+    finally:
+        type(strat).cache = orig_cache
+        strat.on_dispose()
+
+
 def test_step_cycle_reentrancy_updates_now_and_caps_infinite_loop(tmp_path: Path, monkeypatch):
     """Re-entrant _step_cycle must use the newest timestamp and cap passes to avoid 100% CPU spin."""
     strat = _make_strategy(tmp_path, margin_mode="cross", dry_run=True)

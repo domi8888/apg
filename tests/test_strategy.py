@@ -472,6 +472,67 @@ def test_fast_move_guard_pauses_and_gradually_rearms():
     assert len([i for i in s.desired_intents() if i.kind is OrderKind.ENTRY]) == 4
 
 
+def test_fast_move_guard_resume_resets_window_and_rearms_per_bar():
+    cfg = APGConfig()
+    cfg.grid.anchor_policy = "fixed"
+    cfg.grid.fixed_delta_pct = 0.01
+    cfg.grid.max_levels = 10
+    cfg.grid.fixed_qty = Decimal("0.002")
+    cfg.profit.k_a = 0.0
+    cfg.profit.g_min = 0.002
+    cfg.profit.g_max = 0.002
+    cfg.sell_delay.enabled = False
+    cfg.execution.max_active_entries = 5
+    cfg.execution.fast_move_guard = True
+    cfg.execution.fast_move_pct = 0.004
+    cfg.execution.rearm_pullback_pct = 0.002
+    cfg.execution.rearm_stable_sec = 3600
+    cfg.execution.rearm_max_pause_sec = 3600
+    cfg.execution.rearm_levels_per_bar = 2
+
+    for direction in ("up", "down"):
+        s = _ready_strategy(cfg.model_copy(deep=True))
+        s.evaluate_risk(_account(), ts=T0)
+        s.on_price(T0, 50000.0, high=50000.0, low=50000.0)
+        s.drain_events()
+        t1 = T0 + timedelta(seconds=60)
+        if direction == "up":
+            s.on_price(t1, 50250.0, high=50250.0, low=50000.0)
+            assert s._guard_active is True
+            t2 = t1 + timedelta(seconds=1)
+            s.on_price(t2, 50120.0, high=50120.0, low=50120.0)
+            assert s._guard_active is False
+            assert s._rearm_allowance == 2
+            for i in range(1, 30):
+                t = t2 + timedelta(milliseconds=20 * i)
+                s.on_price(t, 50120.0 + ((i % 3) - 1) * 5.0)
+                assert s._guard_active is False
+            assert s._rearm_allowance == 2
+            # Next bar's high still contains the pre-resume extreme; must not re-trigger.
+            t3 = t2 + timedelta(seconds=5)
+            s.on_price(t3, 50120.0, high=50250.0, low=50100.0)
+            assert s._guard_active is False
+            assert s._rearm_allowance == 4
+        else:
+            s.on_price(t1, 49750.0, high=50000.0, low=49750.0)
+            assert s._guard_active is True
+            t2 = t1 + timedelta(seconds=1)
+            s.on_price(t2, 49880.0, high=49880.0, low=49880.0)
+            assert s._guard_active is False
+            assert s._rearm_allowance == 2
+            for i in range(1, 30):
+                t = t2 + timedelta(milliseconds=20 * i)
+                s.on_price(t, 49880.0 + ((i % 3) - 1) * 5.0)
+                assert s._guard_active is False
+            assert s._rearm_allowance == 2
+            t3 = t2 + timedelta(seconds=5)
+            s.on_price(t3, 49880.0, high=49900.0, low=49750.0)
+            assert s._guard_active is False
+            assert s._rearm_allowance == 4
+        guard_events = [e[1] for e in s.drain_events() if e[1].startswith("rearm_")]
+        assert guard_events == ["rearm_pause", "rearm_resume"]
+
+
 def test_tp_min_gap_spreads_active_tps():
     cfg = APGConfig()
     cfg.grid.anchor_policy = "fixed"

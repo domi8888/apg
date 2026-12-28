@@ -256,6 +256,106 @@ def test_cumulative_quantization_floor_keeps_zero_step_deferral() -> None:
     assert all(lv.qty == unfloored_qty[lv.level] for lv in deep_common)
 
 
+def test_cumulative_quantization_respects_max_single_order_notional() -> None:
+    # Deferred steps landing on one level must still be capped at max_single_order_notional_frac.
+    cases = [
+        # growth, px, equity, lwf, delta_pct, w_grid_max, max_frac, floor
+        (0.05, "42000", "6000", 0.81, 0.002, 1.0, 0.1, True),
+        (0.05, "75000", "10000", 1.15, 0.005, 1.5, 0.1, False),
+    ]
+    for growth, px_str, eq_str, lwf, delta_pct, w, frac, floor in cases:
+        cfg = make_test_config()
+        cfg.grid.cumulative_quantization = True
+        cfg.grid.level_weight_factor = lwf
+        cfg.grid.level_spacing_growth = growth
+        cfg.grid.delta_min_pct = delta_pct
+        cfg.grid.w_grid_max = w
+        cfg.grid.max_levels = 50
+        cfg.grid.min_order_notional_floor = floor
+        cfg.grid.max_single_order_notional_frac = frac
+        cfg.instrument.step_size = Decimal("0.001")
+        cfg.instrument.min_qty = Decimal("0.001")
+        cfg.instrument.min_notional = Decimal("50")
+        px = Decimal(px_str)
+        equity = Decimal(eq_str)
+        grid = calculate_grid(
+            anchor=px,
+            price=px,
+            delta=(px * Decimal(str(delta_pct))).quantize(Decimal("0.1")),
+            equity=equity,
+            position_qty=Decimal("0"),
+            open_buy_qty=Decimal("0"),
+            open_buy_notional=Decimal("0"),
+            inventory_utilization=0.0,
+            regime_buy_factor=1.0,
+            risk_buy_factor=1.0,
+            config=cfg.grid,
+            instrument=cfg.instrument,
+        )
+        cap = equity * Decimal(str(w)) * Decimal(str(frac))
+        assert grid.levels
+        assert all(lv.qty * lv.price <= cap for lv in grid.levels)
+        assert sum((lv.qty * lv.price for lv in grid.levels), Decimal("0")) <= equity * Decimal(str(w))
+
+
+def test_cumulative_quantization_randomized_invariants() -> None:
+    import random
+
+    rng = random.Random(20261228)
+    for _ in range(80):
+        px = Decimal(rng.choice(["42000", "45000", "48000", "52000", "60000", "75000", "85000"]))
+        equity = Decimal(rng.choice(["3000", "6000", "10000"]))
+        lwf = round(rng.uniform(0.8, 1.4), 2)
+        growth = rng.choice([0.0, 0.05, 0.1, 0.2])
+        delta_pct = rng.choice([0.0014, 0.002, 0.003, 0.005])
+        w = rng.choice([1.0, 1.5, 2.0])
+        frac = rng.choice([0.1, 0.25])
+        nf = rng.choice([0, 5])
+        nfm = rng.choice([1.0, 0.8, 1.6])
+        floor = rng.choice([True, False])
+        cfg = make_test_config()
+        cfg.grid.cumulative_quantization = True
+        cfg.grid.level_weight_factor = lwf
+        cfg.grid.level_spacing_growth = growth
+        cfg.grid.delta_min_pct = delta_pct
+        cfg.grid.w_grid_max = w
+        cfg.grid.max_levels = 50
+        cfg.grid.min_order_notional_floor = floor
+        cfg.grid.max_single_order_notional_frac = frac
+        cfg.grid.near_field_levels = nf
+        cfg.grid.near_field_weight_mult = nfm
+        cfg.instrument.step_size = Decimal("0.001")
+        cfg.instrument.min_qty = Decimal("0.001")
+        cfg.instrument.min_notional = Decimal("50")
+        grid = calculate_grid(
+            anchor=px,
+            price=px,
+            delta=(px * Decimal(str(delta_pct))).quantize(Decimal("0.1")),
+            equity=equity,
+            position_qty=Decimal("0"),
+            open_buy_qty=Decimal("0"),
+            open_buy_notional=Decimal("0"),
+            inventory_utilization=0.0,
+            regime_buy_factor=1.0,
+            risk_buy_factor=1.0,
+            config=cfg.grid,
+            instrument=cfg.instrument,
+        )
+        budget = equity * Decimal(str(w))
+        cap = budget * Decimal(str(frac))
+        total = Decimal("0")
+        prev_price: Decimal | None = None
+        for lv in grid.levels:
+            assert lv.qty > 0
+            assert lv.qty * lv.price >= cfg.instrument.min_notional
+            assert lv.qty * lv.price <= cap
+            if prev_price is not None:
+                assert lv.price < prev_price
+            prev_price = lv.price
+            total += lv.qty * lv.price
+        assert total <= budget
+
+
 def test_front_loaded_and_two_tier_weights_preserve_total_budget() -> None:
     cfg = make_test_config()
     cfg.grid.cumulative_quantization = True

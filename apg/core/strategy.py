@@ -931,10 +931,12 @@ class StrategyCore:
                 self._rearm_allowance = 0
                 self._event(ts, "rearm_pause", {"dir": "down", "drop": round(drop, 6), "price": price})
             elif self._rearm_allowance is not None:
-                cap = cfg.max_active_entries if cfg.max_active_entries is not None else self.config.grid.max_levels
-                self._rearm_allowance = min(cap, self._rearm_allowance + max(1, cfg.rearm_levels_per_bar))
-                if self._rearm_allowance >= cap:
-                    self._rearm_allowance = None
+                # 只在 bar 收盘（携带 high/low）推进恢复档数，避免高频 quote tick 瞬间放满
+                if high is not None or low is not None:
+                    cap = cfg.max_active_entries if cfg.max_active_entries is not None else self.config.grid.max_levels
+                    self._rearm_allowance = min(cap, self._rearm_allowance + max(1, cfg.rearm_levels_per_bar))
+                    if self._rearm_allowance >= cap:
+                        self._rearm_allowance = None
             return
 
         # 保护中：更新极值并检查恢复条件
@@ -960,6 +962,9 @@ class StrategyCore:
             self._rearm_allowance = min(cap, max(1, cfg.rearm_levels_per_bar))
             if self._rearm_allowance >= cap:
                 self._rearm_allowance = None
+            # 恢复后清空旧 60s 窗口，避免同一段急涨/急跌在下一 tick 再次触发 pause，
+            # 造成 rearm_pause/rearm_resume 每 tick 抖动刷屏；之后从恢复后的价格重新累计。
+            self.reset_price_window()
             self._event(ts, "rearm_resume", {"price": price, "extreme": ext})
 
     def on_price(

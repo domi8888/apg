@@ -1035,6 +1035,14 @@ class APGNautilusStrategy(Strategy):
     def on_order_accepted(self, event: OrderAccepted) -> None:
         coid = event.client_order_id.value
         self._release_pending_submit(coid)
+        order = self.cache.order(event.client_order_id)
+        if order is not None and getattr(order, "is_closed", False):
+            # Delayed/duplicate OrderAccepted after a terminal state (e.g. cancel) must not resurrect the order.
+            try:
+                self.log.warning(f"Stale OrderAccepted ignored: coid={coid}")
+            except Exception:
+                pass
+            return
         meta = self._order_meta.get(coid)
         if meta:
             key = self._slot_key_from_meta(meta)

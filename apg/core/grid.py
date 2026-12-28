@@ -385,6 +385,11 @@ def calculate_grid(
                                 if not broke_budget:
                                     any_floored = True
                                 lvl_qty = floor_q
+                        if lvl_qty > 0 and lvl_qty * bid > max_single_notional:
+                            # 前序延迟步长累积到本档后仍须服从单笔名义上限
+                            lvl_qty = quantize_down(max_single_notional / bid, step)
+                            if not broke_budget:
+                                any_capped = True
                         prev_q_steps = new_q_steps
                         if s_guard_ok and not broke_budget and raw_weights is not None:
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
@@ -527,6 +532,11 @@ def calculate_grid(
                                 if not broke_budget:
                                     any_floored = True
                                 lvl_qty = floor_q
+                        if lvl_qty > 0 and lvl_qty * bid > max_single_notional:
+                            # 前序延迟步长累积到本档后仍须服从单笔名义上限
+                            lvl_qty = quantize_down(max_single_notional / bid, step)
+                            if not broke_budget:
+                                any_capped = True
                         prev_q_steps = new_q_steps
                         if s_guard_ok and not broke_budget and raw_weights is not None:
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
