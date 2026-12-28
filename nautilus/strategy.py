@@ -1629,7 +1629,9 @@ class APGNautilusStrategy(Strategy):
             return
         tick = self.apg_config.instrument.tick_size
         step = self.apg_config.instrument.step_size
-        qty_tol = step * Decimal(max(0, int(self.apg_config.execution.qty_change_tolerance_steps)))
+        qty_tol_steps = step * Decimal(max(0, int(self.apg_config.execution.qty_change_tolerance_steps)))
+        qty_tol_frac = to_decimal(max(0.0, float(self.apg_config.execution.qty_change_tolerance_frac)))
+        exit_reprice_pct = to_decimal(max(0.0, float(self.apg_config.execution.exit_reprice_threshold_pct)))
         reprice_thresh = to_decimal(self.apg_config.execution.reprice_threshold_delta_frac) * (
             self.core.delta or Decimal("0")
         )
@@ -1702,8 +1704,9 @@ class APGNautilusStrategy(Strategy):
                     continue
                 cur_px = Decimal(str(keep.price))
                 cur_leaves = Decimal(str(keep.leaves_qty))
+                eff_qty_tol = max(qty_tol_steps, cur_leaves * qty_tol_frac)
                 recently_mod = key in self._last_modify_ts and (now - self._last_modify_ts[key]) < min_mod_iv
-                if (abs(cur_px - px) < reprice_thresh or cur_px == px) and abs(cur_leaves - intent.qty) <= qty_tol:
+                if (abs(cur_px - px) < reprice_thresh or cur_px == px) and abs(cur_leaves - intent.qty) <= eff_qty_tol:
                     continue
                 if recently_mod:
                     continue
@@ -1810,7 +1813,10 @@ class APGNautilusStrategy(Strategy):
                 # Never cancel/replace a partially filled TP order when remainder already matches lot qty
                 if Decimal(str(getattr(existing, "filled_qty", 0))) > 0 and cur_leaves <= intent.qty:
                     continue
-                if cur_px == px and cur_leaves == intent.qty:
+                exit_px_ok = cur_px == px or (
+                    exit_reprice_pct > 0 and abs(cur_px - px) < cur_px * exit_reprice_pct
+                )
+                if exit_px_ok and cur_leaves == intent.qty:
                     continue
                 if mkey in self._last_modify_ts and (now - self._last_modify_ts[mkey]) < min_mod_iv:
                     continue

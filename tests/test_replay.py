@@ -453,3 +453,83 @@ def test_intrabar_low_mdd_and_liquidation_simulation():
     assert res_liq.max_drawdown_1m == 1.0
     assert res_liq.liquidated_ts == trade_start + timedelta(minutes=7)
     assert any(ev == "liquidation" for _, ev, _ in res_liq.events)
+
+
+def test_sync_orders_relative_qty_and_exit_reprice_tolerance():
+    from apg.backtest.replay import BacktestConfig, ReplayResult, _OrderBook, _sync_orders
+    from apg.core.strategy import OrderIntent
+    from apg.core.types import OrderKind, Side
+
+    cfg = _cfg()
+    cfg.instrument.tick_size = Decimal("0.0001")
+    cfg.instrument.step_size = Decimal("1")
+    cfg.execution.qty_change_tolerance_steps = 1
+    cfg.execution.qty_change_tolerance_frac = 0.02  # 2% relative qty tolerance
+    cfg.execution.exit_reprice_threshold_pct = 0.001  # 10bps exit price tolerance
+
+    strat = StrategyCore(cfg)
+    strat.delta = Decimal("0.005")
+    book = _OrderBook(latency_sec=1.0)
+    res = ReplayResult(
+        config=cfg,
+        bt_config=BacktestConfig(),
+        initial_equity=cfg.initial_equity,
+        final_equity=cfg.initial_equity,
+    )
+
+    t0 = T0
+    entry_1 = OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("0.1500"), qty=Decimal("1000"), level=1)
+    exit_1 = OrderIntent(kind=OrderKind.EXIT, side=Side.SELL, price=Decimal("0.1600"), qty=Decimal("500"), lot_id="L1")
+    _sync_orders(book, [entry_1, exit_1], t0, cfg, strat, res, enforce_cooldown=False)
+    assert res.orders_placed == 2
+    assert res.orders_canceled == 0
+
+    # Small altcoin qty jitter (+15 out of 1000 = 1.5% <= 2%) and exit price jitter (0.0001 / 0.16 = 0.0625% < 0.1%)
+    # must NOT trigger cancel/replace churn
+    entry_2 = OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("0.1500"), qty=Decimal("1015"), level=1)
+    exit_2 = OrderIntent(kind=OrderKind.EXIT, side=Side.SELL, price=Decimal("0.1601"), qty=Decimal("500"), lot_id="L1")
+    _sync_orders(book, [entry_2, exit_2], t0 + timedelta(seconds=60), cfg, strat, res, enforce_cooldown=False)
+    assert res.orders_placed == 2
+    assert res.orders_canceled == 0
+
+    # Moving beyond tolerance (+30 = 3% > 2%, exit +0.0003 = 0.1875% > 0.1%) MUST replace both
+    entry_3 = OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("0.1500"), qty=Decimal("1030"), level=1)
+    exit_3 = OrderIntent(kind=OrderKind.EXIT, side=Side.SELL, price=Decimal("0.1603"), qty=Decimal("500"), lot_id="L1")
+    _sync_orders(book, [entry_3, exit_3], t0 + timedelta(seconds=120), cfg, strat, res, enforce_cooldown=False)
+    assert res.orders_placed == 4
+    assert res.orders_canceled == 2
+
+
+def test_warmup_snapshot_zero_divergence_parity():
+    from apg.backtest.replay import build_warmup_snapshot, precompute_indicator_bars
+
+    cfg = _cfg()
+    cfg.indicators.indicator_timeframe = "5m"
+    # Build 200 minutes of synthetic 1m bars aligned on clock boundary
+    bars: list[Bar] = []
+    prev = 100.0
+    for i in range(600):
+        px = 100.0 + 1.5 * math.sin(i / 17.0) - 0.002 * i
+        o = prev
+        h = max(o, px) + 0.15
+        l = min(o, px) - 0.15
+        bars.append(Bar(ts=T0 + timedelta(minutes=i), open=o, high=h, low=l, close=px, volume=10.0))
+        prev = px
+
+    trade_start = T0 + timedelta(minutes=400)
+    warm_bars = [b for b in bars if b.ts < trade_start]
+    trade_bars = [b for b in bars if b.ts >= trade_start]
+
+    bt = BacktestConfig(trade_start_ts=trade_start, record_snapshots=False)
+    res_full = run_backtest(bars, cfg, bt)
+
+    pre = precompute_indicator_bars(bars, 5)
+    snap = build_warmup_snapshot(warm_bars, cfg, trade_start, pre_agg=pre)
+    assert snap is not None
+    res_cached = run_backtest(trade_bars, cfg, bt, warmup_snapshot=snap)
+
+    assert res_cached.final_equity == res_full.final_equity
+    assert res_cached.max_drawdown_1m == res_full.max_drawdown_1m
+    assert res_cached.orders_placed == res_full.orders_placed
+    assert res_cached.orders_canceled == res_full.orders_canceled
+    assert res_cached.fills == res_full.fills

@@ -594,6 +594,8 @@ def calculate_grid(
             _out_s_guard["used"] = used
             _out_s_guard["break_total"] = break_total
             _out_s_guard["pos_notional"] = position_notional
+            _out_s_guard["raw_weights"] = raw_weights
+            _out_s_guard["eff_d"] = float(eff_d)
         else:
             _out_s_guard["valid"] = False
     return result

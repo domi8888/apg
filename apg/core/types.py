@@ -82,8 +82,16 @@ class Fill:
     order_id: str | None = None
 
 
+_POW10_CACHE: dict[Decimal, bool] = {}
+
+
 def to_decimal(value: object) -> Decimal:
     """Convert float/int/str to Decimal without binary-float noise."""
+    t = type(value)
+    if t is Decimal:
+        return value  # type: ignore[return-value]
+    if t is int:
+        return Decimal(value)  # type: ignore[arg-type]
     if isinstance(value, Decimal):
         return value
     if isinstance(value, int):
@@ -92,8 +100,14 @@ def to_decimal(value: object) -> Decimal:
 
 
 def _is_power_of_ten_step(step: Decimal) -> bool:
+    cached = _POW10_CACHE.get(step)
+    if cached is not None:
+        return cached
     t = step.as_tuple()
-    return (not t.sign) and t.digits == (1,) and isinstance(t.exponent, int) and t.exponent <= 0
+    res = (not t.sign) and t.digits == (1,) and isinstance(t.exponent, int) and t.exponent <= 0
+    if len(_POW10_CACHE) < 1024:
+        _POW10_CACHE[step] = res
+    return res
 
 
 def quantize_down(value: Decimal, step: Decimal) -> Decimal:

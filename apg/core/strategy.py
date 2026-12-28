@@ -152,6 +152,10 @@ class StrategyCore:
         self._entry_cache_key: tuple | None = None
         self._entry_cache_bounds: list[Decimal | None] = [None, None]
         self._entry_cache_intents: list[OrderIntent] = []
+        self._entry_cache_ref_price: Decimal | None = None
+        self._entry_cache_sizing_eq: Decimal | None = None
+        self._entry_cache_inv_util: float | None = None
+        self._entry_cache_s_guard: dict | None = None
         self._exit_cache_key: tuple | str | None = None
         self._exit_cache_any_floored: bool = False
         self._exit_cache_min_raw_px: Decimal | None = None
@@ -168,9 +172,6 @@ class StrategyCore:
         self._foff_d: Decimal = Decimal("0")
         self._daily_atr_key: tuple[float | None, int] | None = None
         self._daily_atr_d: Decimal = Decimal("0")
-        self._entry_cache_sizing_eq: Decimal | None = None
-        self._entry_cache_inv_util: float | None = None
-        self._entry_cache_s_guard: dict | None = None
         # V8 状态：峰值权益、宏观逆势护栏强度、Maker 逆势降险状态与粘性挂单价
         self._peak_equity: Decimal = self.config.initial_equity
         self._bear_guard_severity: float = 0.0
@@ -1515,6 +1516,19 @@ class StrategyCore:
             if gcfg.post_only_use_market_price and self.last_close is not None and self.last_close > 0:
                 eff_ceiling = min(self.last_ref_price, self.last_close)
 
+            use_weighted_cfg = (
+                gcfg.fixed_qty is None
+                and (
+                    gcfg.cumulative_quantization
+                    or gcfg.level_weight_factor != 1.0
+                    or (gcfg.near_field_levels > 0 and gcfg.near_field_weight_mult != 1.0)
+                )
+            )
+            key_ref_price = (
+                None
+                if (use_weighted_cfg and gcfg.budget_uses_realized_equity and not ecfg.skew_enabled)
+                else self.last_ref_price
+            )
             struct_entry_key = (
                 self.warmup_ready,
                 self.anchor_price,
@@ -1526,7 +1540,7 @@ class StrategyCore:
                 gcfg.epoch_slot_isolation,
                 gcfg.detach_pool_enabled,
                 self.current_regime,
-                self.last_ref_price,
+                key_ref_price,
                 self.effective_stress_drawdown,
                 self._guard_active,
                 self._rearm_allowance,
@@ -1560,10 +1574,37 @@ class StrategyCore:
                 and (max_below is None or eff_ceiling > max_below)
                 and (min_above is None or eff_ceiling <= min_above)
             ):
-                if sizing_eq == self._entry_cache_sizing_eq and inv_util == self._entry_cache_inv_util:
+                ref_same = self.last_ref_price == self._entry_cache_ref_price
+                if ref_same and sizing_eq == self._entry_cache_sizing_eq and inv_util == self._entry_cache_inv_util:
                     entry_hit = True
-                elif not ecfg.skew_enabled and self._entry_cache_s_guard and self._entry_cache_s_guard.get("valid"):
+                elif (
+                    not ecfg.skew_enabled
+                    and self._entry_cache_s_guard
+                    and self._entry_cache_s_guard.get("valid")
+                    and self.last_ref_price > 0
+                ):
                     sg = self._entry_cache_s_guard
+                    if ref_same:
+                        w_norm_new = sg["w_norm"]
+                    else:
+                        r_f = float(sizing_delta / self.last_ref_price)
+                        d_f = sg["eff_d"]
+                        growth_f = gcfg.level_spacing_growth
+                        if r_f > 0.0 and d_f > 0.0:
+                            if growth_f > 0.0:
+                                n_eff_w = max(1.0, math.log1p(d_f * growth_f / r_f) / math.log1p(growth_f))
+                            else:
+                                n_eff_w = max(1.0, d_f / r_f)
+                        else:
+                            n_eff_w = 1.0
+                        m_cov = max(1, min(gcfg.max_levels, int(math.ceil(n_eff_w))))
+                        frac_last = max(0.0, min(1.0, n_eff_w - (m_cov - 1)))
+                        if frac_last <= 0.0:
+                            frac_last = 1.0
+                        rw = sg["raw_weights"]
+                        w_norm_new = sum(rw[: m_cov - 1]) + frac_last * rw[m_cov - 1]
+                        if w_norm_new <= 0.0:
+                            w_norm_new = 1.0
                     budget_new = sizing_eq * self._w_grid_max_dec()
                     if gcfg.inventory_decay and inv_util > 0.0:
                         inv_c = 1.0 if inv_util > 1.0 else inv_util
@@ -1576,7 +1617,7 @@ class StrategyCore:
                         * max(0.0, eff_buy_factor)
                     )
                     budget_new_f = float(budget_new)
-                    s_new = budget_new_f * buy_scale_f / sg["w_norm"]
+                    s_new = budget_new_f * buy_scale_f / w_norm_new
                     m_new = budget_new_f * float(gcfg.max_single_order_notional_frac)
                     if (
                         sg["s_lo"] < s_new < sg["s_hi"]
@@ -1676,6 +1717,7 @@ class StrategyCore:
                     self._entry_cache_bounds[:] = bounds
                     self._entry_cache_s_guard = s_guard if s_guard.get("valid") else None
                 self._entry_cache_key = struct_entry_key
+                self._entry_cache_ref_price = self.last_ref_price
                 self._entry_cache_sizing_eq = sizing_eq
                 self._entry_cache_inv_util = inv_util
                 self._entry_cache_intents = entry_intents
@@ -1713,6 +1755,10 @@ class StrategyCore:
             and self._shave_pool > 0
             and now_ts is not None
             and self.current_regime is not Regime.UP_TREND
+            and (
+                not pcfg.profit_shave_detached_only
+                or any(self.ledger.lots[lid].is_detached for lid in self.ledger._open_ids)
+            )
         )
         derisk_cd_ok = (
             self._derisk_active

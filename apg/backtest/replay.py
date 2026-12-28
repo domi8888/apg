@@ -9,17 +9,21 @@ a lot opened in a bar can never be sold in the same bar.
 
 from __future__ import annotations
 
+import bisect
+import copy
 import csv
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Iterable, Iterator, Literal
+from typing import Iterable, Iterator, Literal, Sequence
 
 from apg.core.config import APGConfig
 from apg.core.lots import LotLedger
-from apg.core.risk import AccountState, isolated_long_liquidation_price
+from apg.core.risk import AccountState, RiskEngine, isolated_long_liquidation_price
 from apg.core.strategy import OrderIntent, StrategyCore
+from apg.core.vip import VipModel
 from apg.core.types import (
     Bar,
     Fill,
@@ -372,21 +376,195 @@ def _position_from_lots(ledger: LotLedger) -> tuple[Decimal, Decimal]:
     return qty, cost / qty
 
 
+@dataclass
+class WarmupSnapshot:
+    """Exact post-warmup StrategyCore + BarAggregator state at ``trade_start_ts``."""
+
+    strategy: StrategyCore
+    agg: BarAggregator
+    bars_processed: int
+    started_at: datetime
+
+
+@dataclass
+class PreAggregatedIndicators:
+    """Clock-aligned N-minute indicator bars pre-aggregated once from a 1m bar series."""
+
+    minutes: int
+    bars: list[Bar]
+    close_ts: list[datetime]
+    bar_ts_epoch: list[float]
+
+
+def precompute_indicator_bars(bars_1m: Sequence[Bar], minutes: int) -> PreAggregatedIndicators:
+    """Aggregate 1m bars into completed clock-aligned N-minute bars once for reuse."""
+    agg = BarAggregator(minutes)
+    out_bars: list[Bar] = []
+    out_close: list[datetime] = []
+    out_ts: list[float] = []
+    for b in bars_1m:
+        comp, comp_close = agg.update(b)
+        if comp is not None and comp_close is not None:
+            out_bars.append(comp)
+            out_close.append(comp_close)
+            out_ts.append(comp.ts.timestamp())
+    return PreAggregatedIndicators(minutes=minutes, bars=out_bars, close_ts=out_close, bar_ts_epoch=out_ts)
+
+
+def warmup_config_signature(cfg: APGConfig) -> str:
+    """Hash of all APGConfig fields that can influence StrategyCore warmup state."""
+    payload = (
+        cfg.indicators.model_dump_json()
+        + "|"
+        + cfg.regime.model_dump_json()
+        + "|"
+        + cfg.grid.model_dump_json()
+        + "|"
+        + cfg.fill_rate.model_dump_json()
+        + f"|derisk_ema={cfg.profit.derisk_ema_bars}"
+        + f"|fast_rise={cfg.sell_delay.fast_rise_bars}"
+        + f"|tick={cfg.instrument.tick_size}"
+        + f"|init_eq={cfg.initial_equity}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def build_warmup_snapshot(
+    warmup_bars_1m: Sequence[Bar],
+    config: APGConfig,
+    trade_start_ts: datetime,
+    *,
+    pre_agg: PreAggregatedIndicators | None = None,
+) -> WarmupSnapshot | None:
+    """Build exact StrategyCore + BarAggregator state right at ``trade_start_ts``.
+
+    When ``pre_agg`` is provided (and its timeframe matches ``config.indicators.timeframe_minutes``
+    and the warmup start is aligned on a clock bucket), completed N-minute bars before the
+    final partial bucket are fed directly without walking 1m bars, producing bit-for-bit
+    identical state to the 1m warmup loop.
+    """
+    tf_min = config.indicators.timeframe_minutes
+    strategy = StrategyCore(config)
+    agg = BarAggregator(tf_min)
+
+    if not warmup_bars_1m:
+        return None
+
+    first_ts = warmup_bars_1m[0].ts
+    first_epoch_min = int(first_ts.timestamp() // 60)
+    use_pre = (
+        pre_agg is not None
+        and tf_min > 1
+        and pre_agg.minutes == tf_min
+        and (first_epoch_min % tf_min == 0)
+        and int(trade_start_ts.timestamp() // 60) % tf_min == 0
+    )
+
+    if use_pre and pre_agg is not None:
+        # Final bucket starting at trade_start_ts - tf_min stays inside agg (not flushed until trade_start_ts)
+        last_bucket_start = trade_start_ts - timedelta(minutes=tf_min)
+        lo_i = bisect.bisect_left(pre_agg.bar_ts_epoch, first_ts.timestamp())
+        hi_i = bisect.bisect_left(pre_agg.bar_ts_epoch, last_bucket_start.timestamp())
+        # Verify the pre-aggregated bars actually cover the slice cleanly
+        if lo_i < hi_i and pre_agg.bars[lo_i].ts == first_ts:
+            for k in range(lo_i, hi_i):
+                strategy.on_indicator_bar(pre_agg.bars[k], ts_close=pre_agg.close_ts[k])
+            # Feed only the final bucket's 1m bars into agg so agg's pending bucket matches identically
+            tail_start_ts = last_bucket_start
+            # Find start of final bucket in warmup_bars_1m
+            tail_idx = len(warmup_bars_1m)
+            while tail_idx > 0 and warmup_bars_1m[tail_idx - 1].ts >= tail_start_ts:
+                tail_idx -= 1
+            bar_index = tail_idx
+            started_at: datetime | None = None
+            for b in warmup_bars_1m[tail_idx:]:
+                bar_index += 1
+                bar_close = b.ts + timedelta(minutes=1)
+                comp, comp_close = agg.update(b)
+                if comp is not None and comp_close is not None:
+                    strategy.on_indicator_bar(comp, ts_close=comp_close)
+                if bar_close >= trade_start_ts:
+                    started_at = bar_close
+                    break
+            if started_at is not None:
+                strategy.drain_events()
+                strategy.fill_rate.reset()
+                strategy._last_delta_update_ts = None
+                if strategy.last_ref_price is not None:
+                    strategy.anchor_price = None
+                    strategy._last_anchor_down_ts = None
+                    strategy._update_anchor(
+                        strategy.last_ref_price,
+                        strategy.delta if strategy.delta is not None else Decimal("0"),
+                        started_at,
+                    )
+                return WarmupSnapshot(
+                    strategy=strategy,
+                    agg=agg,
+                    bars_processed=bar_index,
+                    started_at=started_at,
+                )
+
+    # Fallback: exact 1m warmup walk
+    strategy = StrategyCore(config)
+    agg = BarAggregator(tf_min)
+    bar_index = 0
+    for b in warmup_bars_1m:
+        bar_index += 1
+        bar_close = b.ts + timedelta(minutes=1)
+        comp, comp_close = agg.update(b)
+        if comp is not None and comp_close is not None:
+            strategy.on_indicator_bar(comp, ts_close=comp_close)
+        if bar_close >= trade_start_ts:
+            strategy.drain_events()
+            strategy.fill_rate.reset()
+            strategy._last_delta_update_ts = None
+            if strategy.last_ref_price is not None:
+                strategy.anchor_price = None
+                strategy._last_anchor_down_ts = None
+                strategy._update_anchor(
+                    strategy.last_ref_price,
+                    strategy.delta if strategy.delta is not None else Decimal("0"),
+                    bar_close,
+                )
+            return WarmupSnapshot(
+                strategy=strategy,
+                agg=agg,
+                bars_processed=bar_index,
+                started_at=bar_close,
+            )
+    return None
+
+
 def run_backtest(
     bars_1m: Iterable[Bar],
     config: APGConfig | None = None,
     bt: BacktestConfig | None = None,
     strategy: StrategyCore | None = None,
+    warmup_snapshot: WarmupSnapshot | None = None,
 ) -> ReplayResult:
     """Replay 1m bars through the strategy core and simulate maker fills."""
     config = config or APGConfig()
     bt = bt or BacktestConfig()
-    strategy = strategy or StrategyCore(config)
+    if warmup_snapshot is not None:
+        strategy = copy.deepcopy(warmup_snapshot.strategy)
+        strategy.config = config
+        strategy.risk_engine = RiskEngine(config.risk, config.grid, config.instrument)
+        strategy.vip = VipModel(config.vip)
+        agg = copy.deepcopy(warmup_snapshot.agg)
+        bar_index = warmup_snapshot.bars_processed
+        trading = True
+        started_at_init: datetime | None = warmup_snapshot.started_at
+    else:
+        strategy = strategy or StrategyCore(config)
+        agg = BarAggregator(config.indicators.timeframe_minutes)
+        bar_index = 0
+        trading = bt.trade_start_ts is None
+        started_at_init = None
     ledger = strategy.ledger
     tick = config.instrument.tick_size
     step = config.instrument.step_size
     maker_fee = config.instrument.maker_fee_rate
-    agg = BarAggregator(config.indicators.timeframe_minutes)
     book = _OrderBook(config.execution.latency_sec)
 
     result = ReplayResult(
@@ -394,13 +572,13 @@ def run_backtest(
         bt_config=bt,
         initial_equity=config.initial_equity,
         final_equity=config.initial_equity,
+        started_at=started_at_init,
     )
     fill_mode = bt.fill_mode
     frac = bt.partial_fill_fraction
-    bar_index = 0
     last_close: Decimal = Decimal("0")
-    trading = bt.trade_start_ts is None
     tt_gap = tick * max(1, int(bt.trade_through_ticks))
+    tt_gap_f = float(tt_gap)
     funding_events = sorted(bt.funding or [], key=lambda x: x[0])
     funding_idx = 0
     peak_eq_f = float(config.initial_equity)
@@ -417,6 +595,8 @@ def run_backtest(
     t_bars = 0
     sync_reprice_frac = to_decimal(config.execution.reprice_threshold_delta_frac)
     sync_tol_steps = to_decimal(config.execution.qty_change_tolerance_steps)
+    sync_tol_qty_frac = to_decimal(max(0.0, config.execution.qty_change_tolerance_frac))
+    sync_exit_reprice_pct = to_decimal(max(0.0, config.execution.exit_reprice_threshold_pct))
     sync_mod_cd = timedelta(seconds=max(0, config.execution.min_modify_interval_sec)) if bt.enforce_modify_cooldown else timedelta(0)
     last_synced_intents_version = -1
     last_synced_delta: Decimal | None = None
@@ -518,12 +698,10 @@ def run_backtest(
 
         if result.started_at is None:
             result.started_at = bar.ts
-        o, h, l, c = (
-            to_decimal(bar.open),
-            to_decimal(bar.high),
-            to_decimal(bar.low),
-            to_decimal(bar.close),
-        )
+        c = to_decimal(bar.close)
+        o_dec: Decimal | None = None
+        h_dec: Decimal | None = None
+        l_dec: Decimal | None = None
         last_close = c
 
         # ---- 1. simulate fills against orders resting from previous bars
@@ -536,10 +714,25 @@ def run_backtest(
             return order.active_ts is not None and order.active_ts < bar_close
 
         def buy_leg() -> None:
-            nonlocal had_book_event
+            nonlocal had_book_event, o_dec, l_dec
             entries = book._entries
             if not entries:
                 return
+            if gap_fill_at_limit:
+                buy_thresh_f = bar.low if fill_mode == "touch" else (bar.low + tt_gap_f)
+                can_skip = True
+                for o_ in entries.values():
+                    if not o_.live or float(o_.price) >= buy_thresh_f - 1e-12:
+                        can_skip = False
+                        break
+                if can_skip:
+                    return
+            if o_dec is None:
+                o_dec = to_decimal(bar.open)
+            if l_dec is None:
+                l_dec = to_decimal(bar.low)
+            o = o_dec
+            l = l_dec
             if gap_fill_at_limit:
                 can_skip = True
                 buy_thresh = l if fill_mode == "touch" else (l + tt_gap)
@@ -601,10 +794,25 @@ def run_backtest(
                     newly_opened.add(lot_id)
 
         def sell_leg() -> None:
-            nonlocal had_book_event
+            nonlocal had_book_event, o_dec, h_dec
             exits = book._exits
             if not exits:
                 return
+            if gap_fill_at_limit:
+                sell_thresh_f = bar.high if fill_mode == "touch" else (bar.high - tt_gap_f)
+                can_skip = True
+                for o_ in exits.values():
+                    if not o_.live or float(o_.price) <= sell_thresh_f + 1e-12:
+                        can_skip = False
+                        break
+                if can_skip:
+                    return
+            if o_dec is None:
+                o_dec = to_decimal(bar.open)
+            if h_dec is None:
+                h_dec = to_decimal(bar.high)
+            o = o_dec
+            h = h_dec
             if gap_fill_at_limit:
                 can_skip = True
                 sell_thresh = h if fill_mode == "touch" else (h - tt_gap)
@@ -753,7 +961,7 @@ def run_backtest(
                 return True
             return False
 
-        if c >= o:
+        if bar.close >= bar.open:
             buy_leg()
             if check_intrabar_low():
                 break
@@ -804,6 +1012,8 @@ def run_backtest(
                 bt.enforce_modify_cooldown,
                 reprice_frac=sync_reprice_frac,
                 tol_steps_dec=sync_tol_steps,
+                tol_qty_frac_dec=sync_tol_qty_frac,
+                exit_reprice_pct_dec=sync_exit_reprice_pct,
                 mod_cd=sync_mod_cd,
             )
             last_synced_intents_version = cur_iv
@@ -876,6 +1086,8 @@ def _sync_orders(
     *,
     reprice_frac: Decimal | None = None,
     tol_steps_dec: Decimal | None = None,
+    tol_qty_frac_dec: Decimal | None = None,
+    exit_reprice_pct_dec: Decimal | None = None,
     mod_cd: timedelta | None = None,
 ) -> bool:
     """Reconcile simulated resting orders against desired intents.
@@ -888,6 +1100,10 @@ def _sync_orders(
     threshold = reprice_frac * delta
     if tol_steps_dec is None:
         tol_steps_dec = to_decimal(config.execution.qty_change_tolerance_steps)
+    if tol_qty_frac_dec is None:
+        tol_qty_frac_dec = to_decimal(max(0.0, config.execution.qty_change_tolerance_frac))
+    if exit_reprice_pct_dec is None:
+        exit_reprice_pct_dec = to_decimal(max(0.0, config.execution.exit_reprice_threshold_pct))
     if mod_cd is None:
         mod_cd = timedelta(seconds=max(0, config.execution.min_modify_interval_sec)) if enforce_cooldown else timedelta(0)
     deferred = False
@@ -929,7 +1145,8 @@ def _sync_orders(
                     result.orders_canceled += 1
         if keep is not None:
             price_ok = keep.price == intent.price or abs(keep.price - intent.price) < threshold
-            qty_ok = keep.qty == intent.qty or (abs(keep.qty - intent.qty) / step) <= tol_steps_dec
+            qty_tol = max(step * tol_steps_dec, keep.qty * tol_qty_frac_dec)
+            qty_ok = keep.qty == intent.qty or abs(keep.qty - intent.qty) <= qty_tol
             if price_ok and qty_ok:
                 continue
             last_m = book.last_entry_mod_ts.get(lv_key)
@@ -956,7 +1173,10 @@ def _sync_orders(
         key = tuple(intent.lot_ids) if intent.lot_ids else (intent.lot_id or "",)
         order = existing_exits.get(key)
         if order is not None and order.client_order_id in book.orders:
-            if order.price == intent.price and order.qty == intent.qty:
+            exit_px_ok = order.price == intent.price or (
+                exit_reprice_pct_dec > 0 and abs(order.price - intent.price) < order.price * exit_reprice_pct_dec
+            )
+            if exit_px_ok and order.qty == intent.qty:
                 continue
             last_xm = book.last_exit_mod_ts.get(key)
             if mod_cd and last_xm is not None and (now - last_xm) < mod_cd:

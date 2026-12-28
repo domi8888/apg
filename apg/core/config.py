@@ -335,6 +335,10 @@ class ExecutionConfig(BaseModel):
     min_modify_interval_sec: int = 10
     latency_sec: float = 1.0
     qty_change_tolerance_steps: int = 0
+    # 相对数量比例改单容差（与 qty_change_tolerance_steps 取大值，解决低价山寨币按绝对步数频繁撤改单；默认 0.0 保持向后兼容）
+    qty_change_tolerance_frac: float = 0.0
+    # 退出单价格相对改单容差比例（如 0.0005 表示 5bps 内不撤改单；默认 0.0 严格价差相等保持向后兼容）
+    exit_reprice_threshold_pct: float = 0.0
     # 同时活跃的买单数量上限（None 表示不限制，只受 max_levels/预算约束）
     max_active_entries: int | None = 10
     # 同时活跃的止盈卖单数量上限（None 表示每个活跃 Lot 都可挂一张）
