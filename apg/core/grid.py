@@ -373,8 +373,19 @@ def calculate_grid(
                             new_q_steps = max(prev_q_steps, unbiased_q)
                         prev_before = prev_q_steps
                         diff_steps = new_q_steps - prev_q_steps
-                        prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
+                        if (
+                            min_not_floor
+                            and diff_steps > 0
+                            and (lvl_qty < min_qty or lvl_qty * bid < min_notional)
+                        ):
+                            min_for_not = quantize_up(min_notional / bid, step)
+                            floor_q = max(min_qty, min_for_not)
+                            if floor_q * bid <= max_single_notional:
+                                if not broke_budget:
+                                    any_floored = True
+                                lvl_qty = floor_q
+                        prev_q_steps = new_q_steps
                         if s_guard_ok and not broke_budget and raw_weights is not None:
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
                             cum_c += c_lv
@@ -504,8 +515,19 @@ def calculate_grid(
                             new_q_steps = max(prev_q_steps, unbiased_q)
                         prev_before = prev_q_steps
                         diff_steps = new_q_steps - prev_q_steps
-                        prev_q_steps = new_q_steps
                         lvl_qty = Decimal(diff_steps) * step if diff_steps > 0 else Decimal("0")
+                        if (
+                            min_not_floor
+                            and diff_steps > 0
+                            and (lvl_qty < min_qty or lvl_qty * bid < min_notional)
+                        ):
+                            min_for_not = quantize_up(min_notional / bid, step)
+                            floor_q = max(min_qty, min_for_not)
+                            if floor_q * bid <= max_single_notional:
+                                if not broke_budget:
+                                    any_floored = True
+                                lvl_qty = floor_q
+                        prev_q_steps = new_q_steps
                         if s_guard_ok and not broke_budget and raw_weights is not None:
                             c_lv = (raw_weights[level - 1] / bid_f) / step_f
                             cum_c += c_lv

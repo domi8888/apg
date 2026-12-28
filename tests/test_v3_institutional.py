@@ -147,6 +147,115 @@ def test_cumulative_quantization_left_aligned_preserves_level_one() -> None:
             assert len(grid.levels) >= 10
 
 
+def test_cumulative_quantization_min_notional_floor_below_50k() -> None:
+    """Below 50k, 1 step (0.001) < min_notional (50) must be floored instead of silently skipped."""
+    for growth in (0.1, 0.0):
+        for px_str in ("48000", "49900"):
+            cfg = make_test_config()
+            cfg.grid.cumulative_quantization = True
+            cfg.grid.level_weight_factor = 1.18
+            cfg.grid.stress_drawdown = 0.085
+            cfg.grid.level_spacing_growth = growth
+            cfg.grid.delta_min_pct = 0.0014
+            cfg.grid.w_grid_max = 1.0
+            cfg.grid.max_levels = 50
+            cfg.grid.min_order_notional_floor = True
+            cfg.instrument.step_size = Decimal("0.001")
+            cfg.instrument.min_qty = Decimal("0.001")
+            cfg.instrument.min_notional = Decimal("50")
+            px = Decimal(px_str)
+            delta = (px * Decimal("0.0014")).quantize(Decimal("0.1"))
+            out_guard: dict = {}
+            grid = calculate_grid(
+                anchor=px,
+                price=px,
+                delta=delta,
+                equity=Decimal("6000"),
+                position_qty=Decimal("0"),
+                open_buy_qty=Decimal("0"),
+                open_buy_notional=Decimal("0"),
+                inventory_utilization=0.0,
+                regime_buy_factor=1.0,
+                risk_buy_factor=1.0,
+                config=cfg.grid,
+                instrument=cfg.instrument,
+                _out_s_guard=out_guard,
+            )
+            assert grid.levels
+            assert grid.levels[0].level == 1
+            assert grid.levels[0].qty == Decimal("0.002")
+            if growth > 0.0:
+                # Floor must not advance prev_q_steps and cause phase-drift skips (e.g. 1,3,5,...).
+                assert [lv.level for lv in grid.levels[:5]] == [1, 2, 3, 4, 5]
+                assert all(lv.qty == Decimal("0.002") for lv in grid.levels[:5])
+            assert all(lv.qty * lv.price >= Decimal("50") for lv in grid.levels)
+            total_notional = sum((lv.qty * lv.price for lv in grid.levels), Decimal("0"))
+            assert total_notional <= Decimal("6000")
+            # Flooring changes S->qty mapping at these levels; cache guard must be conservative.
+            assert out_guard.get("valid") is False
+
+
+def _grid_below_50k(growth: float, px_str: str, *, floor: bool):
+    cfg = make_test_config()
+    cfg.grid.cumulative_quantization = True
+    cfg.grid.level_weight_factor = 1.18
+    cfg.grid.stress_drawdown = 0.085
+    cfg.grid.level_spacing_growth = growth
+    cfg.grid.delta_min_pct = 0.0014
+    cfg.grid.w_grid_max = 1.0
+    cfg.grid.max_levels = 50
+    cfg.grid.min_order_notional_floor = floor
+    cfg.instrument.step_size = Decimal("0.001")
+    cfg.instrument.min_qty = Decimal("0.001")
+    cfg.instrument.min_notional = Decimal("50")
+    px = Decimal(px_str)
+    return calculate_grid(
+        anchor=px,
+        price=px,
+        delta=(px * Decimal("0.0014")).quantize(Decimal("0.1")),
+        equity=Decimal("6000"),
+        position_qty=Decimal("0"),
+        open_buy_qty=Decimal("0"),
+        open_buy_notional=Decimal("0"),
+        inventory_utilization=0.0,
+        regime_buy_factor=1.0,
+        risk_buy_factor=1.0,
+        config=cfg.grid,
+        instrument=cfg.instrument,
+    )
+
+
+def test_cumulative_quantization_without_floor_keeps_skipping_below_min_notional() -> None:
+    grid = _grid_below_50k(0.1, "48000", floor=False)
+    assert grid.levels
+    assert grid.levels[0].level > 1
+
+
+def test_cumulative_quantization_floor_keeps_deep_quantization_unchanged() -> None:
+    floored = _grid_below_50k(0.1, "48000", floor=True)
+    unfloored = _grid_below_50k(0.1, "48000", floor=False)
+    unfloored_qty = {lv.level: lv.qty for lv in unfloored.levels}
+    # Floor only rewrites the affected level qty; cumulative steps for later levels stay identical.
+    common = [lv for lv in floored.levels if lv.level in unfloored_qty]
+    assert common
+    assert all(lv.qty == unfloored_qty[lv.level] for lv in common)
+
+
+def test_cumulative_quantization_floor_keeps_zero_step_deferral() -> None:
+    floored = _grid_below_50k(0.0, "48000", floor=True)
+    unfloored = _grid_below_50k(0.0, "48000", floor=False)
+    by_lvl = {lv.level: lv for lv in floored.levels}
+    assert by_lvl[1].qty == Decimal("0.002")
+    # Levels with diff_steps == 0 must stay deferred (not floored to min size).
+    assert not any(lvl in by_lvl for lvl in range(2, 24))
+    # Deferred steps must still emit multi-step sizes once cumulative raw steps catch up.
+    assert max(lv.qty for lv in floored.levels) > Decimal("0.002")
+    unfloored_qty = {lv.level: lv.qty for lv in unfloored.levels}
+    deep_common = [lv for lv in floored.levels if lv.level >= 35 and lv.level in unfloored_qty]
+    assert deep_common
+    assert all(lv.qty == unfloored_qty[lv.level] for lv in deep_common)
+
+
 def test_front_loaded_and_two_tier_weights_preserve_total_budget() -> None:
     cfg = make_test_config()
     cfg.grid.cumulative_quantization = True

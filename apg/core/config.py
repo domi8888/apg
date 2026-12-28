@@ -90,14 +90,16 @@ class GridConfig(BaseModel):
     level_spacing_growth: float = 0.0
     # True 时按未扩距前的 delta_base 计算 q_notional，使库存扩距真正拉深兜底跌幅
     sizing_uses_base_delta: bool = False
-    # True 时当 qty_raw > 0 且剩余预算足够，兜底取整到满足 min_notional 的最小手数，防止被取整归零
+    # True 时当 qty_raw > 0 且剩余预算足够，兜底取整到满足 min_notional 的最小手数，防止被取整归零；
+    # weighted + cumulative_quantization 路径同样生效（已分配正步长但低于 min_notional 的档位向上兜底，受单笔上限约束）
     min_order_notional_floor: bool = False
     # 价格区间去重：候选买价与任一未平仓 Lot 建仓价距离 < price_dedup_gap_frac * delta 时跳过
     price_dedup_gap_frac: float = 0.0
     # V3 执行与定量增强（默认关闭以保持 V1/V2 完全向后兼容）
     # True 时买单上限按 min(ref_price, last_close) 过滤，避免 5m 参考价滞后造成 post-only (GTX) 拒单
     post_only_use_market_price: bool = False
-    # True 时用“第 1 档保底 1 步长 + 后续档位无偏半步长误差扩散累积量化”替代逐档向下取整，防高价静默跳过第 1 档且消除整梯队向上偏置
+    # True 时用“第 1 档保底 1 步长 + 后续档位无偏半步长误差扩散累积量化”替代逐档向下取整，防高价静默跳过第 1 档且消除整梯队向上偏置；
+    # diff_steps == 0 仍延迟到后续档位；diff_steps > 0 但低于 min_notional 时由 min_order_notional_floor 兜底
     cumulative_quantization: bool = False
     # 逐档名义权重系数 w_k = level_weight_factor^(k-1)（<1 近场加码提周转，=1 等权，>1 温和补仓摊薄均价）
     level_weight_factor: float = 1.0
