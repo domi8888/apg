@@ -125,6 +125,8 @@ class GridConfig(BaseModel):
     anchor_policy: Literal["fill_anchor", "rolling", "down_only", "cycle", "fixed", "elastic", "ema_band_lower"] = "fill_anchor"
     # 仅 anchor_policy="fixed" 时生效：指定固定锚点价格（Decimal 字符串）；设置后忽略参考价与偏移，重启也强制使用该值
     fixed_anchor_price: Decimal | None = None
+    # 锚点上限封顶价（非 None 时，所有非 fixed 策略初始化或上移锚点均不超过该价格）
+    anchor_max_price: Decimal | None = None
     # ema_band_lower 锚点下轨均线周期（按分钟计，自动按 indicator_timeframe 折算根数；默认 [60, 120, 240] = 1h/2h/4h）
     anchor_band_ema_minutes: list[int] = Field(default_factory=lambda: [60, 120, 240])
     # True 时锚点下轨取 min(*ema_band_emas, bar_close)，保证跌破均线带时首档合法且不破坏权重结构
@@ -311,6 +313,8 @@ class ProfitConfig(BaseModel):
     runner_trail_activate_sigma_mult: float = 0.60
     runner_trail_retrace_sigma_mult: float = 0.30
     runner_trail_floor_sigma_mult: float = 0.48
+    # 分层深单接针止盈放大（>0 时，属于 entry_near_count 之外的远场深单成交后，止盈率不低于该值）
+    deep_entry_tp_g: float = 0.0
 
 
 class FillRateConfig(BaseModel):
@@ -370,6 +374,11 @@ class ExecutionConfig(BaseModel):
     rearm_stable_sec: int = 120
     rearm_max_pause_sec: int = 600
     rearm_levels_per_bar: int = 2
+    # 净库存增加速度限速（15m/1h 内 买入笔数 - 卖出笔数 >= 上限 时暂停买单；震荡双向买卖不误杀）
+    max_net_buy_per_15m: int = 0
+    max_net_buy_per_1h: int = 0
+    # True 时，急跌重挂保护（fast_move_guard）期间仅暂停浅单（entry_near_count），保留远场深单接针
+    guard_keep_deep_entries: bool = False
 
 
 class SellDelayConfig(BaseModel):

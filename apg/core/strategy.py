@@ -88,6 +88,8 @@ class StrategyCore:
         self._spread_sum: float = 0.0
         self._recent_fill_ts: deque[datetime] = deque()
         self._recent_entry_ts: deque[datetime] = deque()
+        self._inv_flow_events: deque[tuple[datetime, int]] = deque()
+        self._entry_rate_limited: bool = False
         # 快速行情重挂保护状态（用单调队列 O(1) 维护滑动窗口最高/最低价，避免高频 tick 下 O(N) 扫描打满 CPU）
         self._price_window: deque[tuple[datetime, float]] = deque()
         self._price_max_dq: deque[tuple[int, float]] = deque()
@@ -102,6 +104,7 @@ class StrategyCore:
         self._rearm_allowance: int | None = None
         # 分层挂单的粘性槽位：避免每根 bar 重算导致撤改单
         self._entry_slots: set[int] = set()
+        self._deep_entry_levels: set[int] = set()
         self._tp_slots: dict[str, None] = {}
         self._last_delta_update_ts: datetime | None = None
 
@@ -637,6 +640,42 @@ class StrategyCore:
                 if lot.tp_state is TPState.WAIT_PULLBACK:
                     self._activate_lot(lot, ts_close, reason="regime_exit")
 
+    def _cap_anchor(self, price: Decimal) -> Decimal:
+        cap = self.config.grid.anchor_max_price
+        if cap is None:
+            return price
+        cap_dec = to_decimal(cap).quantize(self.config.instrument.tick_size)
+        return cap_dec if price > cap_dec else price
+
+    def _update_entry_rate_limit(self, ts: datetime | None) -> bool:
+        ecfg = self.config.execution
+        nlim15 = ecfg.max_net_buy_per_15m
+        nlim60 = ecfg.max_net_buy_per_1h
+        if nlim15 <= 0 and nlim60 <= 0:
+            self._entry_rate_limited = False
+            return False
+        if ts is None:
+            return self._entry_rate_limited
+        cutoff_60 = ts - timedelta(minutes=60)
+        cutoff_15 = ts - timedelta(minutes=15)
+        while self._inv_flow_events and self._inv_flow_events[0][0] <= cutoff_60:
+            self._inv_flow_events.popleft()
+        net_15 = 0
+        net_60 = 0
+        for t, sign in self._inv_flow_events:
+            net_60 += sign
+            if t > cutoff_15:
+                net_15 += sign
+        limited = (nlim15 > 0 and net_15 >= nlim15) or (nlim60 > 0 and net_60 >= nlim60)
+        if limited != self._entry_rate_limited:
+            self._entry_rate_limited = limited
+            self._event(
+                ts,
+                "entry_rate_limit_pause" if limited else "entry_rate_limit_resume",
+                {"net_15m": net_15, "net_1h": net_60, "lim_15m": nlim15, "lim_1h": nlim60},
+            )
+        return limited
+
     def _update_anchor(self, ref_price: Decimal, delta: Decimal, ts_close: datetime) -> None:
         if self.config.grid.anchor_policy == "fixed" and self.config.grid.fixed_anchor_price is not None:
             fixed = to_decimal(self.config.grid.fixed_anchor_price).quantize(Decimal("0.1"))
@@ -655,6 +694,7 @@ class StrategyCore:
             target = self._compute_ema_band_lower(price_for_cap)
             if target is None:
                 target = price_for_cap.quantize(self.config.instrument.tick_size)
+            target = self._cap_anchor(target)
             if self.anchor_price is None:
                 self.anchor_price = target
                 self._last_anchor_down_ts = None
@@ -782,23 +822,26 @@ class StrategyCore:
             if k > 0 and self.last_atr and base_px > 0:
                 daily_atr_frac = (float(self.last_atr) / float(base_px)) * math.sqrt(self.bars_per_day)
                 offset = to_decimal(k * daily_atr_frac)
-            self.anchor_price = (base_px * (Decimal("1") - offset)).quantize(Decimal("0.1"))
+            self.anchor_price = self._cap_anchor(
+                (base_px * (Decimal("1") - offset)).quantize(Decimal("0.1"))
+            )
             self._event(ts_close, "anchor_init", {"anchor": str(self.anchor_price)})
             return
         if policy == "rolling":
-            self.anchor_price = ref_price
+            self.anchor_price = self._cap_anchor(ref_price)
         elif policy == "down_only":
             threshold = to_decimal(self.config.grid.reanchor_down_threshold_delta) * delta
             if ref_price < self.anchor_price - threshold:
                 old = self.anchor_price
-                self.anchor_price = ref_price
-                self._event(ts_close, "anchor_down", {"from": str(old), "to": str(ref_price)})
+                self.anchor_price = self._cap_anchor(ref_price)
+                self._event(ts_close, "anchor_down", {"from": str(old), "to": str(self.anchor_price)})
         elif policy == "cycle":
             # 空仓时锚点跟随参考价（每轮重新定锚）；持仓期间锚点固定，槽位复用
-            if not self.ledger.open_lots() and ref_price != self.anchor_price:
+            cand = self._cap_anchor(ref_price)
+            if not self.ledger.open_lots() and cand != self.anchor_price:
                 old = self.anchor_price
-                self.anchor_price = ref_price
-                self._event(ts_close, "anchor_cycle", {"from": str(old), "to": str(ref_price)})
+                self.anchor_price = cand
+                self._event(ts_close, "anchor_cycle", {"from": str(old), "to": str(cand)})
         elif policy == "fixed":
             # 部署时定锚后固定不动，槽位复用
             return
@@ -813,15 +856,19 @@ class StrategyCore:
                 up_thresh = to_decimal(self.config.grid.reanchor_up_threshold_delta) * delta
                 down_thresh = to_decimal(self.config.grid.reanchor_down_threshold_delta) * delta
                 if self.config.grid.reanchor_up_when_flat and ref_price > self.anchor_price + up_thresh:
-                    old = self.anchor_price
                     up_off = to_decimal(self.config.grid.reanchor_up_offset_pct)
-                    self.anchor_price = (ref_price * (Decimal("1") - up_off)).quantize(Decimal("0.1"))
-                    self._event(ts_close, "anchor_elastic_up", {"from": str(old), "to": str(self.anchor_price)})
+                    cand_up = self._cap_anchor((ref_price * (Decimal("1") - up_off)).quantize(Decimal("0.1")))
+                    if cand_up > self.anchor_price:
+                        old = self.anchor_price
+                        self.anchor_price = cand_up
+                        self._event(ts_close, "anchor_elastic_up", {"from": str(old), "to": str(self.anchor_price)})
                 elif self.config.grid.reanchor_down_when_flat and ref_price < self.anchor_price - down_thresh:
-                    old = self.anchor_price
                     dn_off = to_decimal(self.config.grid.anchor_offset_pct)
-                    self.anchor_price = (ref_price * (Decimal("1") - dn_off)).quantize(Decimal("0.1"))
-                    self._event(ts_close, "anchor_elastic_down", {"from": str(old), "to": str(self.anchor_price)})
+                    cand_dn = self._cap_anchor((ref_price * (Decimal("1") - dn_off)).quantize(Decimal("0.1")))
+                    if cand_dn != self.anchor_price:
+                        old = self.anchor_price
+                        self.anchor_price = cand_dn
+                        self._event(ts_close, "anchor_elastic_down", {"from": str(old), "to": str(self.anchor_price)})
         else:  # fill_anchor
             if (
                 self.config.grid.reanchor_up_when_flat
@@ -830,9 +877,11 @@ class StrategyCore:
                 > self.anchor_price
                 + to_decimal(self.config.grid.reanchor_up_threshold_delta) * delta
             ):
-                old = self.anchor_price
-                self.anchor_price = ref_price
-                self._event(ts_close, "anchor_up_flat", {"from": str(old), "to": str(ref_price)})
+                cand_up = self._cap_anchor(ref_price)
+                if cand_up > self.anchor_price:
+                    old = self.anchor_price
+                    self.anchor_price = cand_up
+                    self._event(ts_close, "anchor_up_flat", {"from": str(old), "to": str(self.anchor_price)})
 
     def _w_grid_max_dec(self) -> Decimal:
         wgm = self.config.grid.w_grid_max
@@ -1163,6 +1212,19 @@ class StrategyCore:
                     target_trend = to_decimal(profit_cfg.trend_tp_g)
                 g_rate = max(g_min, min(target_trend, cap))
                 self._event(fill.ts, "trend_tp_lot", {"lot_level": fill.level, "g_rate": str(g_rate)})
+            if (
+                profit_cfg.deep_entry_tp_g > 0
+                and fill.level is not None
+                and fill.level in self._deep_entry_levels
+            ):
+                deep_g = to_decimal(profit_cfg.deep_entry_tp_g)
+                if deep_g > g_rate:
+                    g_rate = deep_g
+                    self._event(
+                        fill.ts,
+                        "deep_entry_tp_lot",
+                        {"lot_level": fill.level, "g_rate": str(g_rate), "entry_price": str(fill.price)},
+                    )
             is_runner = False
             if (
                 profit_cfg.runner_enabled
@@ -1263,6 +1325,10 @@ class StrategyCore:
                 self._event(fill.ts, "lot_merged", {"lot_id": lot.lot_id, "qty": str(lot.original_qty)})
             self._recent_fill_ts.append(fill.ts)
             self._recent_entry_ts.append(fill.ts)
+            ecfg = self.config.execution
+            if ecfg.max_net_buy_per_15m > 0 or ecfg.max_net_buy_per_1h > 0:
+                self._inv_flow_events.append((fill.ts, 1))
+                self._update_entry_rate_limit(fill.ts)
             self.vip.record_fill(fill.ts, fill.price * fill.qty, fill.fee)
             if not self.config.sell_delay.enabled and not (lot.is_runner and profit_cfg.runner_trail_enabled):
                 # 不延迟卖出：成交后立刻挂目标价卖单（post-only，卖价不低于成交价）
@@ -1304,6 +1370,10 @@ class StrategyCore:
                     self._shave_pool = max(Decimal("0"), self._shave_pool + delta_realized)
             self._recent_fill_ts.append(fill.ts)
             self.vip.record_fill(fill.ts, fill.price * fill.qty, fill.fee)
+            ecfg = self.config.execution
+            if ecfg.max_net_buy_per_15m > 0 or ecfg.max_net_buy_per_1h > 0:
+                self._inv_flow_events.append((fill.ts, -1))
+                self._update_entry_rate_limit(fill.ts)
             if fill.lot_id in self._derisk_lot_prices:
                 self._derisk_lot_prices.pop(fill.lot_id, None)
                 self._last_derisk_fill_ts = fill.ts
@@ -1534,6 +1604,7 @@ class StrategyCore:
                 if (use_weighted_cfg and gcfg.budget_uses_realized_equity and not ecfg.skew_enabled)
                 else self.last_ref_price
             )
+            rate_limited = self._update_entry_rate_limit(self._last_eval_ts)
             struct_entry_key = (
                 self.warmup_ready,
                 self.anchor_price,
@@ -1548,6 +1619,7 @@ class StrategyCore:
                 key_ref_price,
                 self.effective_stress_drawdown,
                 self._guard_active,
+                rate_limited,
                 self._rearm_allowance,
                 self.ledger._version,
                 self.ledger._open_qty,
@@ -1639,8 +1711,9 @@ class StrategyCore:
                 entry_intents = self._entry_cache_intents
             else:
                 recomputed = True
-                if self._guard_active:
+                if rate_limited or (self._guard_active and not ecfg.guard_keep_deep_entries):
                     self._entry_slots.clear()
+                    self._deep_entry_levels.clear()
                     entry_intents = []
                     self._entry_cache_bounds[:] = [None, None]
                     self._entry_cache_s_guard = None
@@ -1703,7 +1776,10 @@ class StrategyCore:
                             factor = 1.0 - (1.0 - ecfg.skew_min_entry_factor) * frac
                             eff_max_entries = max(1, int(round(eff_max_entries * factor)))
                     entry_levels = self._select_entry_levels(all_levels, eff_max_entries)
-                    if self._rearm_allowance is not None:
+                    if self._guard_active and ecfg.guard_keep_deep_entries:
+                        # 急跌保护中仅保留深单接针，暂停浅单追跌
+                        entry_levels = [lvl for lvl in entry_levels if lvl.level in self._deep_entry_levels]
+                    if self._rearm_allowance is not None and not (self._guard_active and ecfg.guard_keep_deep_entries):
                         entry_levels = entry_levels[: max(0, self._rearm_allowance)]
                     if eff_max_entries is not None:
                         entry_levels = entry_levels[: max(0, eff_max_entries)]
@@ -2228,6 +2304,8 @@ class StrategyCore:
                 selected_levels.add(lvl.level)
                 selected_prices.append(lvl.price)
         selected.sort(key=lambda l: l.level)
+        near_levels = {lvl.level for lvl in levels[:near_k]}
+        self._deep_entry_levels = {lvl.level for lvl in selected if lvl.level not in near_levels}
         return selected
 
     def _select_exit_slots(self, candidates: list[tuple[Lot, OrderIntent]]) -> list[tuple[Lot, OrderIntent]]:
