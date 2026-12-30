@@ -211,6 +211,18 @@ def test_live_cross_uses_exchange_liquidation_and_net_collateral(strategy, monke
     strategy._build_account_state(D("46000"))
     assert not strategy._account_ready
 
+    # Immediately after our own fill, brief REST catch-up window must not flip account_ready False
+    import time
+    strategy._last_fill_mono = time.monotonic()
+    strategy._exchange_margin_wake.clear()
+    strategy._build_account_state(D("46000"))
+    assert strategy._account_ready
+    assert strategy._exchange_margin_wake.is_set()
+    # Once the grace window expires without REST catching up, fail-safe still engages
+    strategy._last_fill_mono = time.monotonic() - (strategy._exchange_margin_refresh_sec + 1.0)
+    strategy._build_account_state(D("46000"))
+    assert not strategy._account_ready
+
 
 def test_stale_cycle_cancels_owned_buy_but_never_touches_external_order(strategy):
     mine, other = _buy("mine"), _buy("other")

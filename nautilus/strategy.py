@@ -180,7 +180,9 @@ class APGNautilusStrategy(Strategy):
         self._exchange_margin_last_stale_ts: float = 0.0
         self._exchange_margin_lock = threading.Lock()
         self._exchange_margin_stop = threading.Event()
+        self._exchange_margin_wake = threading.Event()
         self._exchange_margin_thread: threading.Thread | None = None
+        self._last_fill_mono: float = 0.0
         self._cycle_running: bool = False
         self._cycle_again: bool = False
         self._pending_cycle_now: datetime | None = None
@@ -383,6 +385,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_stop(self) -> None:
         self._exchange_margin_stop.set()
+        self._exchange_margin_wake.set()
         # Safe stop: mark stopping (allows post-stop fill recording, blocks new order submission),
         # cancel ONLY resting entry buy orders, and KEEP all TP & Runner sell orders!
         # Do NOT close SQLite here so fills arriving during timeout_post_stop are never lost.
@@ -426,6 +429,7 @@ class APGNautilusStrategy(Strategy):
         if self._stop_timer is not None:
             self._stop_timer.cancel()
         self._exchange_margin_stop.set()
+        self._exchange_margin_wake.set()
         if self._cost_task is not None:
             self._cost_task.cancel()
         if self._subscribed_orders:
@@ -750,6 +754,9 @@ class APGNautilusStrategy(Strategy):
                                    entry_spacing=fill.entry_spacing, trade_id=tid)
         self._checkpoint()
         self.store.commit()
+        self._last_fill_mono = time.monotonic()
+        if self.apg_config.instrument.margin_mode == "cross":
+            self._exchange_margin_wake.set()
         self._drain_core_events()
         self.publisher.append_action("offline_fill_reconciled", {
             "source": source, "side": side, "trade_id": tid, "order_id": oid, "qty": str(qty),
@@ -869,6 +876,9 @@ class APGNautilusStrategy(Strategy):
                 "hist_bars": self._historical_bars_seen,
             },
         )
+        self._last_fill_mono = time.monotonic()
+        if self.apg_config.instrument.margin_mode == "cross":
+            self._exchange_margin_wake.set()
         self._drain_core_events()
 
     def on_historical_data(self, data: Any) -> None:
@@ -1315,6 +1325,9 @@ class APGNautilusStrategy(Strategy):
                 },
             )
 
+        self._last_fill_mono = time.monotonic()
+        if self.apg_config.instrument.margin_mode == "cross":
+            self._exchange_margin_wake.set()
         self._drain_core_events()
         # Only re-sync orders when actively running (never submit new orders during stop/replay)
         if not self._stopping and not self._replaying_history and self.core.warmup_ready:
@@ -1565,7 +1578,11 @@ class APGNautilusStrategy(Strategy):
         return None
 
     def _exchange_margin_loop(self) -> None:
-        while not self._exchange_margin_stop.wait(self._exchange_margin_refresh_sec):
+        while not self._exchange_margin_stop.is_set():
+            self._exchange_margin_wake.wait(self._exchange_margin_refresh_sec)
+            self._exchange_margin_wake.clear()
+            if self._exchange_margin_stop.is_set():
+                break
             try:
                 self._refresh_exchange_margin_once(timeout_sec=5.0)
             except Exception:  # noqa: BLE001
@@ -1577,6 +1594,7 @@ class APGNautilusStrategy(Strategy):
         if self._exchange_margin_thread is not None and self._exchange_margin_thread.is_alive():
             return
         self._exchange_margin_stop.clear()
+        self._exchange_margin_wake.clear()
         thread = threading.Thread(target=self._exchange_margin_loop, name="apg-margin-refresh", daemon=True)
         self._exchange_margin_thread = thread
         thread.start()
@@ -1677,7 +1695,14 @@ class APGNautilusStrategy(Strategy):
                 collateral = equity - pos_qty * (mark - avg_px)
             else:
                 if self._live_account and margin.get("venue_qty") != ex_qty:
-                    self._account_ready = False
+                    post_fill_grace = (
+                        self._last_fill_mono > 0.0
+                        and (time.monotonic() - self._last_fill_mono) <= self._exchange_margin_refresh_sec
+                    )
+                    if post_fill_grace:
+                        self._exchange_margin_wake.set()
+                    else:
+                        self._account_ready = False
                 other_maintenance = max(Decimal("0"), margin["maintenance"] - margin.get("venue_maintenance", Decimal("0")))
                 upnl = margin.get("venue_upnl", pos_qty * (mark - avg_px))
                 collateral = margin["total_margin_balance"] - other_maintenance - upnl
@@ -1768,6 +1793,9 @@ class APGNautilusStrategy(Strategy):
             else:
                 self._cancel_entries()
 
+        self._last_fill_mono = time.monotonic()
+        if self.apg_config.instrument.margin_mode == "cross":
+            self._exchange_margin_wake.set()
         self._drain_core_events()
         self._maybe_record_account_snapshot(now, account)
         self._maybe_log_health(now, account)
