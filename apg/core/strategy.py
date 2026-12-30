@@ -1358,6 +1358,8 @@ class StrategyCore:
                 price=fill.price,
                 fee=fill.fee,
                 ts=fill.ts,
+                client_order_id=fill.client_order_id,
+                order_id=fill.order_id,
             )
             delta_realized = lot.realized_pnl - prev_realized
             if self.config.profit.profit_shave_enabled:
@@ -1424,7 +1426,7 @@ class StrategyCore:
                 self._lot_funding[lid] = self._lot_funding.get(lid, Decimal("0")) + share
         self._tp_state_version += 1
 
-    def on_funding(self, ts: datetime, rate: float, mark_price: Decimal) -> Decimal:
+    def on_funding(self, ts: datetime, rate: Decimal | float, mark_price: Decimal) -> Decimal:
         """Accrue 8h funding settlement across open lots (rate > 0 means long pays)."""
         open_lots = self.ledger.open_lots()
         if not open_lots or mark_price <= 0 or rate == 0.0:

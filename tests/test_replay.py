@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from apg.backtest.metrics import buy_and_hold_return, compute_metrics, fifty_fifty_return
 from apg.backtest.replay import BacktestConfig, load_1m_csv, run_backtest
-from apg.core.config import APGConfig, GridConfig, IndicatorConfig, RegimeConfig
+from apg.core.config import APGConfig, ExecutionConfig, GridConfig, IndicatorConfig, RegimeConfig
 from apg.core.strategy import StrategyCore
 from apg.core.types import Bar
 
@@ -14,6 +14,7 @@ T0 = datetime(2025, 1, 1, tzinfo=timezone.utc)
 def _cfg() -> APGConfig:
     return APGConfig(
         indicators=IndicatorConfig(indicator_timeframe="1m"),
+        execution=ExecutionConfig(latency_sec=0),  # isolate price touches at the next open
         regime=RegimeConfig(
             vol_high_pct=1.01,
             vol_extreme_pct=1.01,
@@ -177,10 +178,10 @@ def test_latency_delays_fills():
         _bar(90, o=float(bid) + 0.2, h=float(bid) + 0.25, l=float(bid) - 0.3, c=float(bid) + 0.2)
     ]
     cfg_fast = _cfg()
-    cfg_fast.execution.latency_sec = 1.0
+    cfg_fast.execution.latency_sec = 0
     res_fast = run_backtest(bars, cfg_fast, BacktestConfig(fill_mode="trade_through"), strategy=StrategyCore(cfg_fast))
     cfg_slow = _cfg()
-    cfg_slow.execution.latency_sec = 3600.0
+    cfg_slow.execution.latency_sec = 1.0
     res_slow = run_backtest(bars, cfg_slow, BacktestConfig(fill_mode="trade_through"), strategy=StrategyCore(cfg_slow))
     assert len(res_fast.fills) >= 1
     assert len(res_slow.fills) == 0
@@ -394,8 +395,8 @@ def test_s_interval_cache_bounds_and_invalidations():
 
 
 def test_intrabar_low_mdd_and_liquidation_simulation():
-    # Synthetic flash crash wick: price drops sharply intrabar (low=55) then bounces to close=94.
-    # Close-only MDD misses the wick; intrabar-low MDD catches it and 3x simulate_liquidation triggers wipeout.
+    # The existing unit fixture reaches 45 intrabar and recovers to 94.
+    # Close-only MDD misses the wick. Isolated and cross thresholds can differ.
     cfg = _cfg()
     cfg.initial_equity = Decimal("1000")
     cfg.instrument.leverage = 3
@@ -440,19 +441,40 @@ def test_intrabar_low_mdd_and_liquidation_simulation():
     assert res_no_liq.liquidated is False
     assert res_no_liq.max_drawdown_intrabar_low_1m > res_no_liq.max_drawdown_1m + 0.2
     assert res_no_liq.isolated_liq_breached is True
-    assert res_no_liq.min_cross_liq_buffer_pct is not None and res_no_liq.min_cross_liq_buffer_pct < 0.0
+    assert res_no_liq.min_cross_liq_buffer_pct is not None and res_no_liq.min_cross_liq_buffer_pct > 0.0
 
-    # With simulate_liquidation=True: flash crash wick wipes equity to 0 and halts before recovery bar
+    # Liquidation consumes isolated collateral, leaving unallocated funds intact.
     res_liq = run_backtest(
         bars,
         cfg,
         BacktestConfig(trade_start_ts=trade_start, record_snapshots=False, simulate_liquidation=True),
     )
     assert res_liq.liquidated is True
-    assert res_liq.final_equity == Decimal("0")
-    assert res_liq.max_drawdown_1m == 1.0
+    assert 0 < res_liq.final_equity < cfg.initial_equity
+    assert 0 < res_liq.max_drawdown_1m < 1.0
+    assert res_liq.end_exposure_1m == 0
+    assert all(lot["remaining_qty"] == 0 for lot in res_liq.lots)
+    stats = compute_metrics(res_liq)
+    assert math.isclose(stats["net_grid_pnl"] - stats["liquidation_loss"], stats["net_pnl"])
     assert res_liq.liquidated_ts == trade_start + timedelta(minutes=7)
     assert any(ev == "liquidation" for _, ev, _ in res_liq.events)
+
+    # The same position has enough cross collateral to survive this wick.
+    cfg.instrument.margin_mode = "cross"
+    bt = BacktestConfig(trade_start_ts=trade_start, simulate_liquidation=True)
+    cross = run_backtest(bars, cfg, bt)
+    assert cross.isolated_liq_breached and not cross.liquidated
+    assert cross.trading_bars == len(bars) - 90
+
+    # Increasing exposure can also breach the cross threshold.
+    cfg.instrument.leverage = 5
+    cfg.grid.w_grid_max = 5
+    cross = run_backtest(bars, cfg, bt)
+    assert cross.liquidated and cross.final_equity == 0
+    assert cross.max_drawdown_1m == 1.0
+    assert cross.snapshots[-1].equity == 0
+    assert cross.ended_at == cross.liquidated_ts == cross.snapshots[-1].ts
+    assert cross.trading_bars == 7
 
 
 def test_sync_orders_relative_qty_and_exit_reprice_tolerance():
@@ -496,6 +518,10 @@ def test_sync_orders_relative_qty_and_exit_reprice_tolerance():
     entry_3 = OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("0.1500"), qty=Decimal("1030"), level=1)
     exit_3 = OrderIntent(kind=OrderKind.EXIT, side=Side.SELL, price=Decimal("0.1603"), qty=Decimal("500"), lot_id="L1")
     _sync_orders(book, [entry_3, exit_3], t0 + timedelta(seconds=120), cfg, strat, res, enforce_cooldown=False)
+    assert res.orders_placed == 2
+    assert res.orders_canceled == 2
+    assert not book.orders
+    _sync_orders(book, [entry_3, exit_3], t0 + timedelta(seconds=180), cfg, strat, res, enforce_cooldown=False)
     assert res.orders_placed == 4
     assert res.orders_canceled == 2
 

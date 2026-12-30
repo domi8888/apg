@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Callable
@@ -104,7 +104,7 @@ class LotLedger:
             lot.recompute_target(self.tick_size)
             if lot.tp_state is TPState.ACTIVE and lot.sell_price is not None:
                 lot.sell_price = max(lot.sell_price, lot.target_price)
-            self.fills.append(fill)
+            self.fills.append(replace(fill, lot_id=lot.lot_id))
             self._version += 1
             return lot
 
@@ -133,7 +133,7 @@ class LotLedger:
         self._order_to_lot[key] = lot_id
         self._open_ids[lot_id] = None
         self._open_qty += fill.qty
-        self.fills.append(fill)
+        self.fills.append(replace(fill, lot_id=lot.lot_id))
         self._version += 1
         return lot
 
@@ -145,6 +145,9 @@ class LotLedger:
         price: Decimal,
         fee: Decimal,
         ts: datetime,
+        *,
+        client_order_id: str = "",
+        order_id: str | None = None,
     ) -> Lot:
         if lot_id not in self.lots:
             raise KeyError(f"unknown lot_id: {lot_id}")
@@ -166,7 +169,8 @@ class LotLedger:
         self.fills.append(
             Fill(
                 ts=ts,
-                client_order_id="",
+                client_order_id=client_order_id,
+                order_id=order_id,
                 side=Side.SELL,
                 price=price,
                 qty=qty,

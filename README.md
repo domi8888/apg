@@ -48,8 +48,7 @@ cp configs/example.json ~/my-strategy.json
 
 ## 回测
 
-准备 Binance 风格 1m K 线 CSV（文件名 `BTCUSDC-1m-YYYY-MM-DD.csv`，列含
-`open_time,timestamp,open,high,low,close,volume`），放到任意目录：
+每个 UTC 自然日准备一份 `BTCUSDC-1m-YYYY-MM-DD.csv`，包含 `open_time` 或 `timestamp`（毫秒或微秒）和 `open,high,low,close,volume`。日期范围含起始日、不含结束日。CLI 检查每日 1,440 根分钟线，缺日、断档、重复、乱序和无效 OHLCV 都会终止回测。
 
 ```bash
 .venv/bin/python -m apg.backtest.run \
@@ -62,8 +61,15 @@ cp configs/example.json ~/my-strategy.json
 ```
 
 - 不传 `--config` 时使用 `APGConfig` 默认值；`--variants` 可用 `fixed_grid,atr_grid,atr_ewma,apg_regime,apg_inventory,apg_no_fillrate,apg_no_sell_delay,apg_full`。
-- 支持 `--fill-mode touch`、`--partial-fill 0.5`、`--timeframe 1m|5m|15m`，以及 `--set section.field=value` 临时覆盖参数。
-- 输出：`summary.json`、每个变体的 `metrics.json` / `config.json` / `equity.csv` / `fills.csv` / `lots.csv` / `event_counts.json`。
+- 支持 `--fill-mode touch`、`--partial-fill 0.5`、`--timeframe 1m|5m|15m`。可以重复使用 `--set`，例如 `--set instrument.maker_fee_rate=0.0001`。各变体在覆盖后重新通过配置模型校验。
+- 回测生成 `summary.json`，每个变体另存 `metrics.json`、`config.json`、`equity.csv`、`fills.csv`、`lots.csv` 和 `event_counts.json`。
+
+### 回测口径
+
+- 5m、15m 指标在最后一根分钟线收盘时更新。只有开盘时已生效的订单才参与当分钟撮合。默认延迟 1 秒会跳过下单后第一个不完整的分钟，零延迟可从下一根分钟线开始撮合。撤换分两轮处理，部分成交按剩余量核对。`--max-bar-volume-share 0.1` 限制同一分钟买卖合计不超过该分钟成交量的 10%，默认 0 表示不限。
+- CLI 自动读取行情目录内的资金费文件 `BTCUSDC-fundingRate-YYYY-MM.csv`，也可重复传入 `--funding 文件名`。支持 Binance 月度文件的 `calc_time,funding_interval_hours,last_funding_rate`。回测用结算分钟开盘价近似标记价格，按该分钟撮合前的持仓计费。缺少全部资金费文件时打印警告并标记 `funding_included=false`，已提供的文件缺期或重复会报错。可用 `--no-funding` 显式排除。
+- 可用保证金扣除仓位及未成交买单占用，新增买单整批预检。CLI 默认开启强平模拟，可用 `--no-simulate-liquidation` 关闭。Python 接口需设置 `BacktestConfig(simulate_liquidation=True)`。以分钟最低成交价近似强平检查价，逐仓触发时扣除该仓初始保证金，全仓触发时按账户权益归零处理，两者均提前结束回放。这是简化模型，未模拟逐档维持保证金、标记价格路径或强平清算费。
+- `max_drawdown` 取逐分钟收盘权益回撤，`max_drawdown_intrabar_low_1m` 同时考虑分钟最低价。快照间隔只影响导出采样。`fills.csv` 每行是一笔库存分摊，合并止盈的多行共享 `execution_id`。`fills` 按成交次数计，`fill_rows` 按分摊行数计。净收益可按 `net_grid_pnl - funding_paid - liquidation_loss` 核对。
 
 ## 模拟盘 / 实盘运行
 

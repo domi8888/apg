@@ -339,7 +339,7 @@ class FillRateConfig(BaseModel):
 class ExecutionConfig(BaseModel):
     reprice_threshold_delta_frac: float = 0.25
     min_modify_interval_sec: int = 10
-    latency_sec: float = 1.0
+    latency_sec: float = Field(default=1.0, ge=0, allow_inf_nan=False)
     qty_change_tolerance_steps: int = 0
     # 相对数量比例改单容差（与 qty_change_tolerance_steps 取大值，解决低价山寨币按绝对步数频繁撤改单；默认 0.0 保持向后兼容）
     qty_change_tolerance_frac: float = 0.0

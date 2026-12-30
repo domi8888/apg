@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
+from statistics import median
 
 from apg.backtest.replay import ReplayResult
 from apg.core.types import OrderKind
@@ -22,37 +23,6 @@ class MetricsReport:
         return dict(self.values)
 
 
-def _daily_equity(result: ReplayResult) -> list[tuple[datetime, float]]:
-    by_day: dict[datetime, float] = {}
-    for snap in result.snapshots:
-        day = snap.ts.replace(hour=0, minute=0, second=0, microsecond=0)
-        by_day[day] = float(snap.equity)
-    if not by_day:
-        return []
-    first_ts = result.snapshots[0].ts
-    first_day = first_ts.replace(hour=0, minute=0, second=0, microsecond=0)
-    series = [(first_day, float(result.initial_equity))]
-    for day in sorted(by_day):
-        if day == first_day:
-            series[0] = (day, by_day[day])
-        else:
-            series.append((day, by_day[day]))
-    return series
-
-
-def _max_drawdown(equity_curve: list[float]) -> float:
-    peak = equity_curve[0] if equity_curve else 0.0
-    max_dd = 0.0
-    for eq in equity_curve:
-        if eq > peak:
-            peak = eq
-        if peak > 0:
-            dd = (peak - eq) / peak
-            if dd > max_dd:
-                max_dd = dd
-    return max_dd
-
-
 def compute_metrics(
     result: ReplayResult,
     stuck_hours: float = 24.0,
@@ -60,30 +30,28 @@ def compute_metrics(
 ) -> MetricsReport:
     initial = float(result.initial_equity)
     final = float(result.final_equity)
-    net_pnl = final - initial
-    snaps = result.snapshots
-
-    if snaps:
-        start = snaps[0].ts
-        end = snaps[-1].ts
-        span_days = max((end - start).total_seconds() / 86400.0, 1.0 / 1440.0)
-    else:
-        span_days = 0.0
+    net_pnl = float(result.final_equity - result.initial_equity)
+    span_days = (
+        (result.ended_at - result.started_at).total_seconds() / 86400.0
+        if result.started_at and result.ended_at else 0.0
+    )
 
     # ---------------- account level
     cagr: float | None = None
-    if span_days > 0 and initial > 0 and final > 0:
-        cagr = (final / initial) ** (days_per_year / span_days) - 1.0
+    if span_days > 0 and initial > 0 and final >= 0:
+        try:
+            cagr = (final / initial) ** (days_per_year / span_days) - 1.0
+        except OverflowError:
+            cagr = None
 
-    equity_curve = [float(s.equity) for s in snaps]
-    max_dd = _max_drawdown(equity_curve) if equity_curve else 0.0
+    max_dd = result.max_drawdown_1m
     calmar = (cagr / max_dd) if (cagr is not None and max_dd > 0) else None
-
-    daily = _daily_equity(result)
+    if calmar is not None and not math.isfinite(calmar):
+        calmar = None
+    daily = [result.initial_equity, *result.daily_closes.values()]
     daily_returns = [
-        (daily[i][1] - daily[i - 1][1]) / daily[i - 1][1]
-        for i in range(1, len(daily))
-        if daily[i - 1][1] > 0
+        float((current - prev) / prev)
+        for prev, current in zip(daily, daily[1:]) if prev > 0
     ]
     sharpe: float | None = None
     sortino: float | None = None
@@ -100,32 +68,22 @@ def compute_metrics(
             if dstd > 0:
                 sortino = mean_r / dstd * math.sqrt(days_per_year)
 
-    exposure_ratios = [
-        float(s.position_qty * s.close / s.equity) if s.equity > 0 else 0.0 for s in snaps
-    ]
-    avg_exposure = sum(exposure_ratios) / len(exposure_ratios) if exposure_ratios else 0.0
-    max_exposure = max(exposure_ratios) if exposure_ratios else 0.0
+    avg_exposure = result.avg_exposure_1m
+    max_exposure = result.max_exposure_1m
+    btc_return = None
+    if result.first_close and result.last_close and initial > 0:
+        btc_return = btc_denominated_benchmark(initial, float(result.first_close), float(result.last_close))
 
-    btc_return: float | None = None
-    if snaps:
-        first_close = float(snaps[0].close)
-        last_close = float(snaps[-1].close)
-        if first_close > 0 and last_close > 0:
-            btc_initial = initial / first_close
-            btc_final = final / last_close
-            if btc_initial > 0:
-                btc_return = (btc_final - btc_initial) / btc_initial
-
-    # ---------------- grid level
+    # The ledger already includes trading fees. Funding and liquidation are
+    # account-level adjustments and are reported separately from grid P&L.
     lots = result.lots
-    realized = sum(float(l.get("realized_pnl", 0)) for l in lots)
-    last_close = float(snaps[-1].close) if snaps else 0.0
-    unrealized = 0.0
-    for l in lots:
-        rem = float(l.get("remaining_qty", 0))
-        if rem > 0:
-            unrealized += rem * last_close - rem * float(l.get("entry_price", 0)) - float(l.get("entry_fee", 0))
-    net_grid_pnl = realized + unrealized
+    realized_d = sum((Decimal(lot["realized_pnl"]) for lot in lots), Decimal("0"))
+    unrealized_d = sum((
+        lot["remaining_qty"] * (result.last_close - lot["entry_price"]) - lot["entry_fee"]
+        for lot in lots if lot["remaining_qty"] > 0 and result.last_close is not None
+    ), Decimal("0"))
+    realized, unrealized = float(realized_d), float(unrealized_d)
+    net_grid_pnl = float(realized_d + unrealized_d)
     realization: float | None = None
     if realized + abs(min(unrealized, 0.0)) > 0:
         realization = realized / (realized + abs(min(unrealized, 0.0)))
@@ -135,7 +93,7 @@ def compute_metrics(
     exit_ts_by_lot: dict[str, datetime] = {}
     for f in result.fills:
         if f.kind is OrderKind.EXIT and f.lot_id is not None:
-            exit_ts_by_lot.setdefault(f.lot_id, f.ts)
+            exit_ts_by_lot[f.lot_id] = max(f.ts, exit_ts_by_lot.get(f.lot_id, f.ts))
     closed_lots = 0
     stuck_lots = 0
     for l in lots:
@@ -147,40 +105,29 @@ def compute_metrics(
             holding_hours.append((exit_ts_by_lot[l["lot_id"]] - entry_time).total_seconds() / 3600.0)
         if status == "CLOSED":
             closed_lots += 1
-        elif end_ts is not None and entry_time is not None:
+        elif status != "LIQUIDATED" and end_ts is not None and entry_time is not None:
             age_h = (end_ts - entry_time).total_seconds() / 3600.0
             if age_h > stuck_hours:
                 stuck_lots += 1
                 holding_hours.append(age_h)
     avg_holding = sum(holding_hours) / len(holding_hours) if holding_hours else None
-    sorted_h = sorted(holding_hours)
-    median_holding = (
-        sorted_h[len(sorted_h) // 2]
-        if sorted_h
-        else None
-    )
+    median_holding = median(holding_hours) if holding_hours else None
 
     sell_fill_rate = (closed_lots / len(lots)) if lots else None
     grid_stuck_rate = (stuck_lots / len(lots)) if lots else None
 
-    util_series = []
-    for s in snaps:
-        if s.equity > 0 and s.close > 0:
-            q_max = float(s.equity) * float(result.config.grid.w_grid_max) / float(s.close)
-            if q_max > 0:
-                util_series.append(float(s.position_qty) / q_max)
-    avg_util = sum(util_series) / len(util_series) if util_series else 0.0
-    max_util = max(util_series) if util_series else 0.0
-
-    total_notional = sum(float(f.price * f.qty) for f in result.fills)
-    sell_notional = sum(float(f.price * f.qty) for f in result.fills if f.kind is OrderKind.EXIT)
-    avg_inv_notional = (
-        sum(float(s.position_qty * s.close) for s in snaps) / len(snaps) if snaps else 0.0
-    )
+    weight = result.config.grid.w_grid_max
+    avg_util = avg_exposure / weight if weight > 0 else 0.0
+    max_util = max_exposure / weight if weight > 0 else 0.0
+    total_notional = float(sum((f.price * f.qty for f in result.fills), Decimal("0")))
+    sell_notional = float(sum((f.price * f.qty for f in result.fills if f.kind is OrderKind.EXIT), Decimal("0")))
+    avg_inv_notional = float(result.avg_inventory_notional)
     inventory_turnover = (sell_notional / avg_inv_notional) if avg_inv_notional > 0 else None
 
     # ---------------- fill efficiency
-    fill_count = len(result.fills)
+    # Each order can match only once per minute. Aggregated exits produce
+    # several allocation rows but count as one execution.
+    fill_count = len({(f.order_id or f.client_order_id, f.ts) for f in result.fills})
     fills_per_day = fill_count / span_days if span_days > 0 else None
     notional_per_day = total_notional / span_days if span_days > 0 else None
     profit_per_fill = (net_grid_pnl / fill_count) if fill_count > 0 else None
@@ -200,6 +147,19 @@ def compute_metrics(
         "span_days": span_days,
         "cagr": cagr,
         "max_drawdown": max_dd,
+        "max_drawdown_1m": max_dd,
+        "max_drawdown_intrabar_low_1m": result.max_drawdown_intrabar_low_1m,
+        "end_btc_exposure": result.end_exposure_1m,
+        "funding_included": result.bt_config.funding is not None,
+        "funding_paid": float(result.funding_paid),
+        "funding_settlements": result.funding_settlements,
+        "simulate_liquidation": result.bt_config.simulate_liquidation,
+        "liquidated": result.liquidated,
+        "liquidation_loss": float(result.liquidation_loss),
+        "liquidation_price_at_event": result.liquidation_price_at_event,
+        "isolated_liq_breached": result.isolated_liq_breached,
+        "min_isolated_liq_buffer_pct": result.min_isolated_liq_buffer_pct,
+        "min_cross_liq_buffer_pct": result.min_cross_liq_buffer_pct,
         "sharpe": sharpe,
         "sortino": sortino,
         "calmar": calmar,
@@ -223,6 +183,7 @@ def compute_metrics(
         "closed_lots": closed_lots,
         # efficiency
         "fills": fill_count,
+        "fill_rows": len(result.fills),
         "fills_per_day": fills_per_day,
         "notional_volume": total_notional,
         "notional_volume_per_day": notional_per_day,
@@ -232,6 +193,8 @@ def compute_metrics(
         "maker_fill_rate": maker_fill_rate,
         "orders_placed": result.orders_placed,
         "orders_canceled": result.orders_canceled,
+        "orders_rejected": result.orders_rejected,
+        "trading_bars": result.trading_bars,
         # diagnostics
         "bars_processed": result.bars_processed,
     }
