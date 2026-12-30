@@ -9,10 +9,10 @@ from apg.store.sqlite import SQLiteStore
 T0 = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 
-def test_schema_has_ten_tables(workdir):
+def test_schema_includes_cash_adjustments(workdir):
     store = SQLiteStore(workdir / "apg.db")
     names = store.table_names()
-    assert len(names) == 10
+    assert "cash_adjustments" in names
     assert "lots" in names and "fills" in names and "orders" in names
     store.close()
 
@@ -90,3 +90,18 @@ def test_snapshots_events_fillrate_vip(workdir):
         for table in ("core_position", "account_snapshots", "strategy_events", "fill_rate_state", "vip_volume"):
             count = store.conn.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
             assert count == 1, table
+
+
+def test_upgrade_preserves_previous_state_and_creates_costs_once(workdir):
+    path = workdir / "upgrade.db"
+    with SQLiteStore(path) as store:
+        store.set_kv("anchor_price", "49900.1")
+        store.conn.execute("DROP TABLE cash_adjustments")
+        store.commit()
+    for _ in range(2):
+        with SQLiteStore(path) as store:
+            assert store.get_kv("anchor_price") == "49900.1"
+            assert "cash_adjustments" in store.table_names()
+            store.add_cost("fee:existing", T0, "USDC", Decimal("0.01"), Decimal("0.01"))
+            store.commit()
+            assert store.total_costs() == Decimal("0.01")

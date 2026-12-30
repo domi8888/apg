@@ -126,3 +126,24 @@ def test_max_drawdown_optional():
     ev = eng.evaluate(_inputs(_account(equity=Decimal("9000"))))
     assert "max_drawdown" in ev.reasons
     assert ev.state is RiskState.HIGH_RISK
+
+
+def test_preflight_includes_working_buys_and_reserves_margin_without_mutating_risk():
+    engine = _engine()
+    acc = _account(available_margin=Decimal("2500"), open_buy_notional=Decimal("1000"),
+                   open_buy_qty=Decimal("0.02"))
+    original = engine.evaluate(_inputs(acc))
+    assert not engine.preflight(Decimal("0.01"), Decimal("500"))
+    assert "low_margin" in engine.preflight(Decimal("0.04"), Decimal("2000"))
+    assert "grid_budget" in engine.preflight(Decimal("0.4"), Decimal("20000"))
+    assert engine.last is original
+    assert acc.open_buy_notional == Decimal("1000")
+
+
+def test_cross_full_fill_uses_collateral_instead_of_configured_leverage():
+    engine = RiskEngine(RiskConfig(), GridConfig(), InstrumentConfig(margin_mode="cross"))
+    acc = _account(cross_collateral=Decimal("500"))
+    engine.evaluate(_inputs(acc))
+    assert "full_fill_liq_assertion" in engine.preflight(Decimal("0.1"), Decimal("5000"))
+    acc.cross_collateral = Decimal("10000")
+    assert engine.preflight(Decimal("0.1"), Decimal("5000")) == []

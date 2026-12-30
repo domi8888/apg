@@ -177,3 +177,20 @@ def test_fixed_qty_mode_scales_with_factors_and_can_gate():
     assert zero.levels == []
     # budget 4800 / (~0.002*47k=94) => ~51 levels
     assert 45 <= len(res.levels) <= 55
+
+
+def test_actual_bid_respects_minimum_and_fixed_qty_is_never_increased():
+    from apg.core.types import quantize_down, quantize_up
+
+    for step in ("0.001", "0.0010", "0.00100"):
+        assert quantize_down(Decimal("0.0019"), Decimal(step)) == Decimal("0.001")
+        assert quantize_up(Decimal("0.0019"), Decimal(step)) == Decimal("0.002")
+
+    inst = InstrumentConfig()
+    for growth in (0.0, 0.1):
+        cfg = GridConfig(fixed_qty=inst.min_qty, level_spacing_growth=growth, min_order_notional_floor=True)
+        result = calculate_grid(
+            Decimal("50000"), Decimal("50000"), inst.tick_size, Decimal("6000"),
+            Decimal("0"), Decimal("0"), Decimal("0"), 0, 1, 1, cfg, inst,
+        )
+        assert result.levels == []

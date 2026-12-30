@@ -675,6 +675,8 @@ def test_dynamic_spacing_weekend_and_dynamic_profit():
 
 def test_inventory_skew_reduces_entries_and_skips_levels():
     cfg = APGConfig()
+    # Warning scales the order to 0.001 BTC. Keep the test focused on skew.
+    cfg.instrument.min_notional = Decimal("40")
     cfg.grid.anchor_policy = "fixed"
     cfg.grid.fixed_delta_pct = 0.001
     cfg.grid.max_levels = 30
@@ -785,3 +787,33 @@ def test_aggregate_tp_merges_selected_lots():
     # aggregated sell price = max target price among the 4 lots
     max_target = max(l.target_price for l in s.ledger.open_lots())
     assert exits[0].price == max_target
+
+
+def test_fill_and_restored_anchor_obey_tick_aligned_ceiling():
+    cfg = APGConfig()
+    cfg.grid.anchor_max_price = Decimal("49900.09")
+    s = _ready_strategy(cfg)
+    s.desired_intents()
+    assert s.anchor_price == Decimal("49900.0")
+    s.on_fill(_buy_fill())
+    assert s.anchor_price == Decimal("49900.0")
+    cfg.grid.anchor_policy = "fixed"
+    cfg.grid.fixed_anchor_price = Decimal("50000")
+    s._update_anchor(s.last_close, s.delta, T0)
+    assert s.anchor_price == Decimal("50000")
+
+
+def test_restore_entry_flow_windows_expire_and_keep_tp_intents():
+    cfg = APGConfig()
+    cfg.execution.max_net_buy_per_15m = 1
+    cfg.sell_delay.enabled = False
+    s = _ready_strategy(cfg)
+    fill = _buy_fill()
+    s.on_fill(fill)
+    restored = _ready_strategy(cfg)
+    restored.ledger.restore_lots(s.ledger.snapshot_rows())
+    restored.restore_fill_window([(fill.ts, fill.side.value)], T0)
+    restored.on_price(T0, float(fill.price))
+    assert [i.kind for i in restored.desired_intents()] == [OrderKind.EXIT]
+    restored.on_price(T0 + timedelta(minutes=15), float(fill.price))
+    assert any(i.kind == OrderKind.ENTRY for i in restored.desired_intents())

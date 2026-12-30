@@ -12,15 +12,15 @@ class InstrumentConfig(BaseModel):
     symbol: str = "BTCUSDC-PERP.BINANCE"
     venue: str = "BINANCE"
     quote_currency: str = "USDC"
-    tick_size: Decimal = Decimal("0.1")
-    step_size: Decimal = Decimal("0.001")
+    tick_size: Decimal = Field(default=Decimal("0.1"), gt=0)
+    step_size: Decimal = Field(default=Decimal("0.001"), gt=0)
     min_qty: Decimal = Decimal("0.001")
     min_notional: Decimal = Decimal("50")  # 已确认 BTCUSDC 永续最小名义 50 USDC
     maker_fee_rate: Decimal = Decimal("0")
     taker_fee_rate: Decimal = Decimal("0")
     leverage: int = 3
     margin_mode: Literal["isolated", "cross"] = "isolated"
-    maintenance_margin_rate: Decimal = Decimal("0.005")
+    maintenance_margin_rate: Decimal = Field(default=Decimal("0.005"), ge=0, lt=1)
 
 
 class IndicatorConfig(BaseModel):
@@ -126,7 +126,7 @@ class GridConfig(BaseModel):
     # 仅 anchor_policy="fixed" 时生效：指定固定锚点价格（Decimal 字符串）；设置后忽略参考价与偏移，重启也强制使用该值
     fixed_anchor_price: Decimal | None = None
     # 锚点上限封顶价（非 None 时，所有非 fixed 策略初始化或上移锚点均不超过该价格）
-    anchor_max_price: Decimal | None = None
+    anchor_max_price: Decimal | None = Field(default=None, gt=0)
     # ema_band_lower 锚点下轨均线周期（按分钟计，自动按 indicator_timeframe 折算根数；默认 [60, 120, 240] = 1h/2h/4h）
     anchor_band_ema_minutes: list[int] = Field(default_factory=lambda: [60, 120, 240])
     # True 时锚点下轨取 min(*ema_band_emas, bar_close)，保证跌破均线带时首档合法且不破坏权重结构
@@ -391,6 +391,8 @@ class SellDelayConfig(BaseModel):
 
 
 class RiskConfig(BaseModel):
+    max_quote_age_sec: int = Field(default=15, gt=0)
+    bar_grace_sec: int = Field(default=15, ge=0)
     warning_inventory_utilization: float = 0.75
     high_risk_inventory_utilization: float = 1.0
     warning_vol_percentile: float = 0.8

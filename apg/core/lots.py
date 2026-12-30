@@ -42,7 +42,6 @@ class Lot:
             self.target_profit_amount = Decimal("0")
             self.target_price = Decimal("0")
             return
-        self.entry_notional = self.entry_price * self.original_qty
         self.target_profit_amount = self.entry_price * self.remaining_qty * self.target_profit_rate
         self.target_price = target_sell_price(
             entry_price=self.entry_price,
@@ -74,6 +73,7 @@ class LotLedger:
         self._open_ids: dict[str, None] = {}
         self._open_qty: Decimal = Decimal("0")
         self._realized: Decimal = Decimal("0")
+        self.cash_costs = Decimal("0")
         self._version: int = 0
 
     # ------------------------------------------------------------------ entries
@@ -94,13 +94,13 @@ class LotLedger:
         if existing_id is not None:
             lot = self.lots[existing_id]
             new_qty = lot.original_qty + fill.qty
-            new_price = (lot.entry_price * lot.original_qty + fill.price * fill.qty) / new_qty
-            lot.entry_price = new_price.quantize(Decimal("0.000001"))
+            new_price = (lot.entry_price * lot.remaining_qty + fill.price * fill.qty) / (lot.remaining_qty + fill.qty)
+            lot.entry_price = new_price
             lot.original_qty = new_qty
             lot.remaining_qty += fill.qty
             self._open_qty += fill.qty
             lot.entry_fee += fill.fee
-            lot.entry_notional = lot.entry_price * lot.original_qty
+            lot.entry_notional += fill.price * fill.qty
             lot.recompute_target(self.tick_size)
             if lot.tp_state is TPState.ACTIVE and lot.sell_price is not None:
                 lot.sell_price = max(lot.sell_price, lot.target_price)
@@ -184,6 +184,7 @@ class LotLedger:
             lot.target_profit_amount = Decimal("0")
             lot.sell_price = None
             self._open_ids.pop(lot_id, None)
+            self._order_to_lot.pop(lot.entry_order_id, None)
         else:
             lot.status = LotStatus.PARTIAL
             lot.recompute_target(self.tick_size)
@@ -212,7 +213,7 @@ class LotLedger:
         return total
 
     def equity(self, initial_equity: Decimal, mark_price: Decimal) -> Decimal:
-        return initial_equity + self.realized_pnl + self.unrealized_pnl(mark_price)
+        return initial_equity + self.realized_pnl - self.cash_costs + self.unrealized_pnl(mark_price)
 
     def reconcile_diff(self, exchange_position_qty: Decimal) -> Decimal:
         return self.open_lots_qty - exchange_position_qty
@@ -236,8 +237,8 @@ class LotLedger:
             data["tp_state"] = TPState(data["tp_state"])
             lot = Lot(**data)
             self.lots[lot.lot_id] = lot
-            self._order_to_lot[lot.entry_order_id] = lot.lot_id
             if lot.remaining_qty > 0:
+                self._order_to_lot[lot.entry_order_id] = lot.lot_id
                 self._open_ids[lot.lot_id] = None
                 self._open_qty += lot.remaining_qty
             self._realized += lot.realized_pnl

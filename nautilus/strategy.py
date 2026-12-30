@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from nautilus_trader.common.component import LiveClock
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.model.data import Bar as NTBar
 from nautilus_trader.model.data import BarSpecification, BarType, QuoteTick
@@ -39,16 +40,24 @@ from nautilus_trader.model.events import (
     OrderRejected,
 )
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
-from nautilus_trader.model.objects import Currency, Price, Quantity
+from nautilus_trader.model.objects import Currency
 from nautilus_trader.trading.strategy import Strategy
 
+from apg.core.checkpoint import TradingCheckpoint
 from apg.core.config import APGConfig
-from apg.core.risk import AccountState, isolated_long_liquidation_price
+from apg.core.risk import AccountState, cross_long_liquidation_price, isolated_long_liquidation_price
 from apg.core.strategy import OrderIntent, StrategyCore
 from apg.core.types import Bar as APGBar
 from apg.core.types import Fill, OrderKind, Side, quantize_down, quantize_up, to_decimal
 from apg.store.sqlite import SQLiteStore
-from nautilus.binance_rest import fetch_account_margin, fetch_user_trades
+from nautilus.binance_rest import (
+    fee_conversion_price,
+    fetch_account_margin,
+    fetch_funding,
+    fetch_position_risk,
+    fetch_user_trades,
+    query_order,
+)
 from nautilus.state import StatePublisher, utc_now_iso
 
 
@@ -93,6 +102,7 @@ class APGNautilusConfig(StrategyConfig, frozen=True):
     health_log_interval_secs: int = 1800
     error_budget_max: int = 10
     dry_run: bool = False
+    live_account: bool = False
 
 
 class APGNautilusStrategy(Strategy):
@@ -107,6 +117,27 @@ class APGNautilusStrategy(Strategy):
         self._warmup_days = config.warmup_days
         self._heartbeat_secs = max(1, config.heartbeat_secs)
         self._dry_run = config.dry_run
+        self._live_account = config.live_account
+        self._last_quote_at: datetime | None = None
+        self._last_minute_at: datetime | None = None
+        self._last_indicator_at: datetime | None = None
+        self._history_core: StrategyCore | None = None
+        self._recovery_error = False
+        self._external_orders = False
+        self._preflight_reasons: list[str] = []
+        self._short_position = False
+        self._account_ready = False
+        self._subscribed_orders = False
+        self._stop_pending: set[str] = set()
+        self._stop_timer: asyncio.TimerHandle | None = None
+        self._startup_bars: list[NTBar] = []
+        self._pending_buy_notional: dict[str, Decimal] = {}
+        self._saved_lot_states: dict[str, tuple] = {}
+        self._last_checkpoint: str | None = None
+        self._cost_sync_at = 0.0
+        self._cost_task: asyncio.Task | None = None
+        self._cost_ready = not config.live_account
+        self._symbol = self.apg_config.instrument.symbol.split(".")[0].removesuffix("-PERP")
 
         self.instrument_id = InstrumentId.from_str(self.apg_config.instrument.symbol)
         self.core = StrategyCore(self.apg_config)
@@ -176,6 +207,9 @@ class APGNautilusStrategy(Strategy):
         except RuntimeError:
             self._loop = None
 
+        if isinstance(self.clock, LiveClock):
+            self._live_account = True
+            self._cost_ready = False
         self._instrument = self.cache.instrument(self.instrument_id)
         if self._instrument is None:
             self.log.error(f"Instrument {self.instrument_id} not found in cache")
@@ -185,9 +219,14 @@ class APGNautilusStrategy(Strategy):
             return
 
         # Persist active config and restore prior open lots + anchor if restarting
+        identity = self.store.check_owner(self._env_name, str(self.instrument_id), self.apg_config.strategy_id)
+        self.store.set_kv("owner", identity)
         self.store.save_config(self.apg_config.strategy_id, self.apg_config.model_dump(mode="json"))
+        self.core.ledger.cash_costs = self.store.total_costs()
+        self.msgbus.subscribe(topic="events.order.*", handler=self._route_order_event)
+        self._subscribed_orders = True
         self._refresh_control(initial=True)
-        if self.apg_config.instrument.margin_mode == "cross" and self._loop is not None:
+        if self._live_account and self.apg_config.instrument.margin_mode == "cross" and self._loop is not None:
             self._refresh_exchange_margin_once(timeout_sec=3.0)
             self._start_exchange_margin_thread()
 
@@ -198,6 +237,15 @@ class APGNautilusStrategy(Strategy):
                 f"Restored {len(saved_lots)} lots from SQLite "
                 f"(open={len(self.core.ledger.open_lots())}, qty={self.core.ledger.open_lots_qty})"
             )
+
+        checkpoint = self.store.get_kv("trading_state")
+        if checkpoint:
+            TradingCheckpoint.model_validate_json(checkpoint).restore(
+                self.core, same_config=self.store.get_kv("checkpoint_config") == self._config_sha
+            )
+        elif saved_lots:
+            self.core._anchor_epoch = max(lot.anchor_epoch for lot in self.core.ledger.lots.values())
+        self._restore_window(self.clock.utc_now())
 
         # Fixed anchor from config takes precedence over any persisted anchor
         fixed_anchor: Decimal | None = None
@@ -213,7 +261,7 @@ class APGNautilusStrategy(Strategy):
         else:
             # Restore locked anchor from SQLite KV first (fallback to snapshot JSON for migration)
             saved_anchor_str = self.store.get_kv("anchor_price")
-            if saved_anchor_str and self.core.ledger.open_lots():
+            if saved_anchor_str and (self.core.ledger.open_lots() or (checkpoint and self.store.get_kv("checkpoint_config") == self._config_sha)):
                 try:
                     self.core.anchor_price = to_decimal(saved_anchor_str)
                     self._last_saved_anchor = self.core.anchor_price
@@ -245,6 +293,9 @@ class APGNautilusStrategy(Strategy):
                 f"Open lots restored without saved anchor; seeded anchor_price={ref_entry} from open lots"
             )
 
+        if self.core.anchor_price is not None:
+            self.core.anchor_price = self.core._cap_anchor(self.core.anchor_price)
+
         # Restore persisted order metadata from SQLite (exchange does not store Nautilus tags)
         for row in self.store.load_orders():
             coid = row.get("client_order_id")
@@ -267,17 +318,17 @@ class APGNautilusStrategy(Strategy):
                     meta["entry_spacing"] = Decimal(str(row["entry_spacing"]))
                 except Exception:
                     pass
-            if meta:
+            if kind is not None:
+                meta["venue_id"] = row.get("order_id")
                 self._order_meta[coid] = meta
 
-        # Merge tags from reconciled open orders in cache (when available)
-        for order in self.cache.orders_open(instrument_id=self.instrument_id):
-            meta = _parse_tags(list(order.tags) if order.tags else None)
-            if meta:
-                self._order_meta[order.client_order_id.value] = meta
-
-        # Reconcile any EXIT TP/Runner fills that happened while the bot was stopped
+        if self._live_account:
+            self._cancel_entries()
         self._reconcile_offline_fills()
+        self._restore_window(self.clock.utc_now())
+        if self._live_account:
+            self._history_core = StrategyCore(self.apg_config)
+            self._schedule_cost_sync()
 
         # Subscribe to quotes and 1m + indicator timeframe bars
         tf_min = self.apg_config.indicators.timeframe_minutes
@@ -333,15 +384,13 @@ class APGNautilusStrategy(Strategy):
         # cancel ONLY resting entry buy orders, and KEEP all TP & Runner sell orders!
         # Do NOT close SQLite here so fills arriving during timeout_post_stop are never lost.
         self._stopping = True
-        canceled_entries = 0
-        for order in self.cache.orders_open(instrument_id=self.instrument_id):
-            if order.side == OrderSide.BUY and not order.is_reduce_only:
-                if not getattr(order, "is_pending_cancel", False):
-                    self.cancel_order(order)
-                    canceled_entries += 1
+        canceled_entries = self._cancel_entries()
+        self._stop_pending.update(cid for cid, key in self._pending_submit_slots.items() if key.startswith("E:"))
+        if self._stop_pending and self._loop is not None and not self._dry_run:
+            self._stop_timer = self._loop.call_later(1, self._check_shutdown, 4)
         self._status = "STOPPED"
         if not self._store_closed:
-            self._persist_anchor_if_changed()
+            self._checkpoint()
             self.store.commit()
         self.publisher.append_action(
             "bot_stopped",
@@ -352,8 +401,35 @@ class APGNautilusStrategy(Strategy):
         )
         self._publish_snapshot()
 
+    def _check_shutdown(self, attempts: int) -> None:
+        # Keep the loop available for acknowledgements within timeout_post_stop.
+        if self._store_closed or self._dry_run:
+            return
+        for cid in list(self._stop_pending):
+            order = self.cache.order(ClientOrderId(cid))
+            if order is None or not self._owns(order):
+                continue
+            if order.is_closed:
+                self._stop_pending.discard(cid)
+            elif order.is_open and not order.is_pending_cancel:
+                self._try_cancel_entry(order)
+        if not self._stop_pending:
+            self.publisher.append_action("shutdown_entries_confirmed")
+        elif attempts > 1:
+            self._stop_timer = self._loop.call_later(1, self._check_shutdown, attempts - 1)
+        self._publish_snapshot()
+
     def on_dispose(self) -> None:
+        if self._stop_timer is not None:
+            self._stop_timer.cancel()
         self._exchange_margin_stop.set()
+        if self._cost_task is not None:
+            self._cost_task.cancel()
+        if self._subscribed_orders:
+            self.msgbus.unsubscribe(topic="events.order.*", handler=self._route_order_event)
+            self._subscribed_orders = False
+        if self._stop_pending:
+            self.publisher.append_action("shutdown_unconfirmed", {"orders": sorted(self._stop_pending)})
         if not self._store_closed:
             try:
                 self.store.commit()
@@ -361,390 +437,285 @@ class APGNautilusStrategy(Strategy):
                 self.store.close()
                 self._store_closed = True
 
-    def _reconcile_offline_fills(self) -> None:
-        """Apply delta BUY & SELL fills from reconciled closed orders that executed while stopped."""
-        ex_qty, _ = self._exchange_position_qty()
-        lot_qty, _ = self.core.position_from_lots()
-        if ex_qty == lot_qty:
+    def _matches_owner(self, row: dict) -> bool:
+        return row["symbol"] == str(self.instrument_id) and row["strategy_id"] == self.apg_config.strategy_id
+
+    def _owns(self, obj: Any) -> bool:
+        if getattr(obj, "instrument_id", self.instrument_id) != self.instrument_id:
+            return False
+        meta = self._order_meta.get(obj.client_order_id.value)
+        if not meta:
+            return False
+        venue = getattr(obj, "venue_order_id", None)
+        if venue and meta.get("venue_id") and venue.value != meta["venue_id"]:
+            return False
+        side = getattr(obj, "order_side", getattr(obj, "side", None))
+        return side is None or (side == OrderSide.BUY) == (meta.get("kind") is OrderKind.ENTRY)
+
+    def _route_order_event(self, event: Any) -> None:
+        # The framework dispatches our RUNNING strategy's events itself. Recovered
+        # EXTERNAL orders and events during post-stop draining need a separate route.
+        if self._store_closed or not (self._stopping or event.strategy_id.value == "EXTERNAL"):
             return
+        if not self._owns(event):
+            return
+        for klass, handler in (
+            (OrderAccepted, self.on_order_accepted), (OrderFilled, self.on_order_filled),
+            (OrderCanceled, self.on_order_canceled), (OrderExpired, self.on_order_expired),
+            (OrderRejected, self.on_order_rejected), (OrderDenied, self.on_order_denied),
+        ):
+            if isinstance(event, klass):
+                handler(event)
+                return
 
-        closed_orders = list(self.cache.orders_closed(instrument_id=self.instrument_id))
-        last_recorded_ts = self.store.latest_fill_ts()
+    def _working_orders(self) -> list:
+        orders = {o.client_order_id.value: o for o in self.cache.orders_open(instrument_id=self.instrument_id)}
+        inflight = getattr(self.cache, "orders_inflight", None)
+        if callable(inflight):
+            for o in inflight(instrument_id=self.instrument_id):
+                orders.setdefault(o.client_order_id.value, o)
+        return list(orders.values())
 
-        def _is_apg_order(o: Any) -> bool:
-            cid = o.client_order_id.value
-            if cid in self._order_meta:
-                return True
-            tags = getattr(o, "tags", None)
-            return bool(tags and "APG" in tags)
-
-        reconciled = 0
-        # Prefer APG's own closed orders over unrelated external orders (e.g. other bots / manual),
-        # preserving chronological order within each group.
-        for order in sorted(closed_orders, key=lambda o: (0 if _is_apg_order(o) else 1, getattr(o, "ts_last", 0))):
-            filled_qty = Decimal(str(order.filled_qty))
-            if filled_qty <= 0:
+    def _cancel_entries(self) -> int:
+        if self._dry_run:
+            return 0
+        sent = 0
+        for order in self._working_orders():
+            if not self._owns(order) or order.side != OrderSide.BUY or order.is_reduce_only:
                 continue
-            coid = order.client_order_id.value
-            recorded_qty = self.store.sum_filled_qty_for_client_order(coid)
-            delta_qty = filled_qty - recorded_qty
-            if delta_qty <= 0:
-                continue
+            if self._stopping:
+                self._stop_pending.add(order.client_order_id.value)
+            if not getattr(order, "is_pending_cancel", False) and self._try_cancel_entry(order):
+                sent += 1
+        return sent
 
-            lot_qty, _ = self.core.position_from_lots()
-            if ex_qty == lot_qty:
-                break
+    def _try_cancel_entry(self, order: Any) -> bool:
+        if self._dry_run or not self._owns(order) or order.side != OrderSide.BUY or order.is_reduce_only:
+            return False
+        try:
+            self.cancel_order(order)
+            return True
+        except Exception as exc:
+            # Continue canceling the other entries even if one cannot be routed.
+            self._recovery_error = True
+            self._record_rolling(self._error_ts)
+            self.publisher.append_action("cancel_unverified", {
+                "client_order_id": order.client_order_id.value, "error": type(exc).__name__,
+            })
+            return False
 
-            avg_px = (
-                Decimal(str(order.avg_px))
-                if getattr(order, "avg_px", None) is not None
-                else Decimal(str(order.price))
-            )
-            ts = _ns_to_dt(order.ts_last) if getattr(order, "ts_last", 0) else self.clock.utc_now()
-            order_id_str = order.venue_order_id.value if order.venue_order_id else coid
-            fee = self._extract_order_commission(order, delta_qty, filled_qty)
-            meta = self._order_meta.get(coid) or _parse_tags(list(order.tags) if order.tags else None)
+    def _restore_window(self, now: datetime) -> None:
+        start = now - timedelta(minutes=max(60, self.apg_config.fill_rate.window_minutes))
+        self.core.restore_fill_window(self.store.fill_window(start), now)
 
-            if order.side == OrderSide.BUY and ex_qty > lot_qty:
-                if last_recorded_ts is not None and ts < last_recorded_ts and not _is_apg_order(order):
+    def _checkpoint(self) -> None:
+        self._persist_anchor_if_changed()
+        data = TradingCheckpoint.capture(self.core).model_dump_json()
+        if data != self._last_checkpoint:
+            self.store.set_kv("trading_state", data)
+            self.store.set_kv("checkpoint_config", self._config_sha)
+            self._last_checkpoint = data
+        for lot in self.core.ledger.open_lots():
+            state = (lot.tp_state, lot.sell_price, lot.high_water, lot.wait_started_ts, lot.is_detached)
+            if self._saved_lot_states.get(lot.lot_id) != state:
+                self.store.upsert_lot(lot)
+                self._saved_lot_states[lot.lot_id] = state
+
+    def _reconcile_offline_fills(self) -> None:
+        ex_qty, _ = self._exchange_position_qty()
+        cached = list(self.cache.orders_closed(instrument_id=self.instrument_id)) + self._working_orders()
+        owned = [o for o in cached if self._owns(o)]
+        for o in owned:
+            coid = o.client_order_id.value
+            venue = getattr(o, "venue_order_id", None)
+            if venue:
+                self._order_meta[coid]["venue_id"] = venue.value
+        if self._live_account:
+            try:
+                self._verify_venue_history(owned, ex_qty)
+            except Exception as exc:
+                self._recovery_error = True
+                self.publisher.append_action("history_unverified", {"error": type(exc).__name__})
+                self.log.error(f"Cannot verify account history ({type(exc).__name__}), entries disabled")
+        else:
+            # Offline engines have no venue history service.
+            for order in sorted(owned, key=lambda o: getattr(o, "ts_last", 0)):
+                coid = order.client_order_id.value
+                filled = Decimal(str(order.filled_qty))
+                delta = filled - self.store.sum_filled_qty_for_client_order(coid)
+                if delta <= 0:
                     continue
-                take = min(delta_qty, ex_qty - lot_qty)
-                fill = Fill(
-                    ts=ts,
-                    client_order_id=coid,
-                    side=Side.BUY,
-                    price=avg_px,
-                    qty=take,
-                    fee=fee,
-                    kind=OrderKind.ENTRY,
-                    level=meta.get("level"),
-                    entry_spacing=meta.get("entry_spacing"),
-                    order_id=coid,
+                self._apply_offline_trade(
+                    coid, self._order_meta[coid].get("venue_id") or coid,
+                    f"offline:{coid}:{filled}", _ns_to_dt(order.ts_last),
+                    "BUY" if order.side == OrderSide.BUY else "SELL",
+                    Decimal(str(order.avg_px or order.price)), delta,
+                    self._extract_order_commission(order, delta, filled), "cache",
                 )
-                lot = self.core.on_fill(fill)
-                if lot is not None:
-                    self.store.upsert_lot(lot)
-                self.store.insert_fill(
-                    ts=ts,
-                    side="BUY",
-                    price=avg_px,
-                    qty=take,
-                    fee=fee,
-                    client_order_id=coid,
-                    order_id=order_id_str,
-                    kind="ENTRY",
-                    level=meta.get("level"),
-                    lot_id=lot.lot_id if lot else None,
-                    entry_spacing=meta.get("entry_spacing"),
-                    trade_id=f"offline:{coid}:{filled_qty}",
-                )
-                self.store.update_order_status(
-                    coid, "FILLED", order_id=order_id_str, filled_quantity=filled_qty, updated_at=ts
-                )
-                reconciled += 1
-                self.publisher.append_action(
-                    "offline_fill_reconciled",
-                    {
-                        "side": "BUY",
-                        "client_order_id": coid,
-                        "price": str(avg_px),
-                        "qty": str(take),
-                        "lot_id": lot.lot_id if lot else None,
-                    },
-                )
-                self.log.info(
-                    f"Reconciled offline ENTRY fill {coid}: qty={take} @ {avg_px}, lot={lot.lot_id if lot else None}"
-                )
-            elif order.side == OrderSide.SELL and lot_qty > ex_qty:
-                primary_lids, fallback_lids = self._candidate_exit_lot_ids(
-                    meta, Decimal(str(order.price)), delta_qty
-                )
-                rem = min(delta_qty, lot_qty - ex_qty)
-                applied_lids: list[str] = []
-                for lid in primary_lids + fallback_lids:
-                    if rem <= 0:
-                        break
-                    lot_obj = self.core.ledger.lots.get(lid)
-                    if lot_obj is None or lot_obj.remaining_qty <= 0:
-                        continue
-                    if lot_obj.entry_time is not None and ts < lot_obj.entry_time:
-                        continue
-                    take = min(lot_obj.remaining_qty, rem)
-                    alloc_fee = fee * take / delta_qty if delta_qty > 0 else Decimal("0")
-                    fill = Fill(
-                        ts=ts,
-                        client_order_id=coid,
-                        side=Side.SELL,
-                        price=avg_px,
-                        qty=take,
-                        fee=alloc_fee,
-                        kind=OrderKind.EXIT,
-                        lot_id=lid,
-                        order_id=coid,
-                    )
-                    updated = self.core.on_fill(fill)
-                    if updated is not None:
-                        self.store.upsert_lot(updated)
-                    self.store.insert_fill(
-                        ts=ts,
-                        side="SELL",
-                        price=avg_px,
-                        qty=take,
-                        fee=alloc_fee,
-                        client_order_id=coid,
-                        order_id=order_id_str,
-                        kind="EXIT",
-                        lot_id=lid,
-                        trade_id=f"offline:{coid}:{filled_qty}",
-                    )
-                    applied_lids.append(lid)
-                    rem -= take
+        if self.core.ledger.open_lots_qty != ex_qty:
+            self.publisher.append_action("unknown_position_mismatch", {
+                "exchange_qty": str(ex_qty), "ledger_qty": str(self.core.ledger.open_lots_qty),
+            })
 
-                if applied_lids:
-                    self.store.update_order_status(
-                        coid, "FILLED", order_id=order_id_str, filled_quantity=filled_qty, updated_at=ts
-                    )
-                    reconciled += 1
-                    self.publisher.append_action(
-                        "offline_fill_reconciled",
-                        {
-                            "side": "SELL",
-                            "client_order_id": coid,
-                            "price": str(avg_px),
-                            "qty": str(delta_qty),
-                            "lot_ids": applied_lids,
-                        },
-                    )
-                    self.log.info(
-                        f"Reconciled offline EXIT fill {coid}: qty={delta_qty} @ {avg_px}, lots={applied_lids}"
-                    )
-
-        if reconciled:
-            self.store.commit()
-            self._drain_core_events()
-
-        # Fallback: when Nautilus skipped the symbol (e.g. 0 pos + 0 open orders after offline TP fill),
-        # query Binance Futures /fapi/v1/userTrades directly to reconcile authoritative fills.
-        cur_lot_qty, _ = self.core.position_from_lots()
-        if abs(ex_qty - cur_lot_qty) > Decimal("0"):
-            self._reconcile_offline_fills_via_rest(ex_qty)
-
-        final_lot_qty, _ = self.core.position_from_lots()
-        if abs(ex_qty - final_lot_qty) > Decimal("0"):
-            self.publisher.append_action(
-                "unknown_position_mismatch",
-                {
-                    "exchange_qty": str(ex_qty),
-                    "ledger_qty": str(final_lot_qty),
-                    "diff": str(ex_qty - final_lot_qty),
-                },
+    def _verify_venue_history(self, owned: list, ex_qty: Decimal) -> None:
+        now = self.clock.utc_now()
+        expected = {o.client_order_id.value: Decimal(str(o.filled_qty)) for o in owned}
+        by_client = {o.client_order_id.value: o for o in owned}
+        active = self.store.load_orders(["OPEN", "ACCEPTED", "PARTIALLY_FILLED", "SUBMITTED"])
+        confirmed = {}
+        for row in active:
+            cid = row["client_order_id"]
+            if cid in expected:
+                order = by_client[cid]
+                status = order.status_string()
+                if not order.is_closed and status not in ("ACCEPTED", "PARTIALLY_FILLED"):
+                    status = "OPEN"
+                confirmed[cid] = status
+                continue
+            # A request may have reached the venue before its acknowledgement reached SQLite.
+            report = query_order(self._symbol, cid, self._env_name)
+            oid = str(report["orderId"])
+            if (report["clientOrderId"] != cid or report["symbol"] != self._symbol
+                    or report["side"] != row["side"] or (row["order_id"] and row["order_id"] != oid)):
+                raise ValueError("Unverified order identity")
+            if report["status"] not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                raise ValueError("Unresolved venue order absent from cache")
+            self._order_meta[cid]["venue_id"] = oid
+            expected[cid] = Decimal(report["executedQty"])
+            confirmed[cid] = report["status"]
+        if self._order_meta:
+            cursor = self.store.get_kv("history_from")
+            # Migrate old DBs by covering at least the reconciliation lookback and
+            # any older still-active orders. Never guess from a net position delta.
+            start = datetime.fromisoformat(cursor) if cursor else min(
+                [now - timedelta(days=7)] + [datetime.fromisoformat(r["created_at"]) for r in active]
             )
-            self.log.warning(
-                f"Startup position mismatch remains after offline reconciliation: "
-                f"exchange={ex_qty}, ledger={final_lot_qty}"
+            self._reconcile_offline_fills_via_rest(ex_qty, start)
+        for cid, qty in expected.items():
+            if self.store.sum_filled_qty_for_client_order(cid) != qty:
+                raise ValueError("Incomplete venue trade history")
+        if self._recovery_error or ex_qty != self.core.ledger.open_lots_qty:
+            raise ValueError("Unverified position or allocations")
+        for cid, status in confirmed.items():
+            self.store.update_order_status(
+                cid, status, order_id=self._order_meta[cid].get("venue_id"), filled_quantity=expected[cid],
             )
+        self.store.set_kv("history_from", (now - timedelta(minutes=2)).isoformat())
+        self.store.commit()
 
     def _fetch_offline_rest_trades(self, start_time: datetime | None) -> list[dict[str, Any]]:
-        raw_sym = self.apg_config.instrument.symbol.split(".")[0].replace("-PERP", "")
-        return fetch_user_trades(
-            symbol=raw_sym,
-            env_name=self._env_name,
-            start_time=start_time,
-        )
+        return fetch_user_trades(symbol=self._symbol, env_name=self._env_name, start_time=start_time)
 
-    def _reconcile_offline_fills_via_rest(self, ex_qty: Decimal) -> None:
-        """Authoritative startup recovery via Binance `/fapi/v1/userTrades` when cache lacks closed orders."""
-        open_lots = self.core.ledger.open_lots()
-        candidates_ts: list[datetime] = []
-        for lot in open_lots:
-            if lot.entry_time is not None:
-                candidates_ts.append(lot.entry_time)
-        last_fill = self.store.latest_fill_ts()
-        if last_fill is not None:
-            candidates_ts.append(last_fill)
-        start_time = (min(candidates_ts) - timedelta(minutes=2)) if candidates_ts else None
+    def _reconcile_offline_fills_via_rest(self, ex_qty: Decimal, start: datetime | None = None) -> None:
+        trades = self._fetch_offline_rest_trades(start)
+        for cid, tr, qty in self._missing_trades(trades, start):
+            oid, tid = str(tr["order_id"]), str(tr["trade_id"])
+            fee = Decimal(tr["commission"]) * qty / Decimal(tr["qty"])
+            if not fee.is_finite():
+                raise ValueError("Invalid exchange fee")
+            if fee and tr["commission_asset"] != self.apg_config.instrument.quote_currency:
+                self._queue_fee(oid, tid, tr["ts"], tr["commission_asset"], fee)
+                fee = Decimal("0")
+            self._apply_offline_trade(cid, oid, tid, tr["ts"], tr["side"], Decimal(tr["price"]),
+                                      qty, fee, "binance_rest_userTrades")
 
-        try:
-            trades = self._fetch_offline_rest_trades(start_time)
-        except Exception as exc:
-            self.log.warning(f"Binance REST offline trade query failed: {exc}")
-            return
-        if not trades:
-            return
-
-        # Map venue order_id -> stored order metadata (if any)
-        order_id_to_meta: dict[str, dict[str, Any]] = {}
-        order_id_to_coid: dict[str, str] = {}
+    def _missing_trades(self, trades: list[dict], start: datetime | None):
+        mapping = {m["venue_id"]: cid for cid, m in self._order_meta.items() if m.get("venue_id")}
         for row in self.store.load_orders():
-            oid = row.get("order_id")
-            coid = row.get("client_order_id")
-            if oid and coid:
-                order_id_to_coid[str(oid)] = str(coid)
-                if coid in self._order_meta:
-                    order_id_to_meta[str(oid)] = self._order_meta[coid]
-
-        # Track cumulative qty per order_id already recorded in DB (handles pre-trade_id migration rows)
-        recorded_by_oid: dict[str, Decimal] = {}
-        seen_by_oid: dict[str, Decimal] = {}
-        reconciled = 0
-
+            if self._matches_owner(row) and row["order_id"] and row["client_order_id"] in self._order_meta:
+                mapping[row["order_id"]] = row["client_order_id"]
+        legacy: dict[str, Decimal] = {}
         for tr in trades:
-            lot_qty, _ = self.core.position_from_lots()
-            if ex_qty == lot_qty:
-                break
-
-            trade_id = str(tr["trade_id"])
-            oid = str(tr["order_id"])
-            side = str(tr["side"]).upper()
-            px = Decimal(str(tr["price"]))
-            qty = Decimal(str(tr["qty"]))
-            ts: datetime = tr["ts"]
-            if qty <= 0:
+            oid, tid = str(tr["order_id"]), str(tr["trade_id"])
+            cid = mapping.get(oid)
+            if not cid or self.store.has_fill_trade_id(tid):
                 continue
-            if self.store.has_fill_trade_id(trade_id):
+            side = tr["side"]
+            kind = self._order_meta[cid]["kind"]
+            if side != ("BUY" if kind is OrderKind.ENTRY else "SELL"):
+                raise ValueError("Trade side conflicts with local order")
+            if oid not in legacy:
+                legacy[oid] = self.store.legacy_filled_qty(oid, start)
+            qty = Decimal(tr["qty"])
+            price = Decimal(tr["price"])
+            if not qty.is_finite() or qty <= 0 or not price.is_finite() or price <= 0:
+                raise ValueError("Invalid exchange execution")
+            # Only rows lacking real IDs consume the legacy skip budget.
+            covered = min(qty, legacy[oid])
+            legacy[oid] -= covered
+            if covered == qty:
                 continue
+            yield cid, tr, qty - covered
 
-            if oid not in recorded_by_oid:
-                recorded_by_oid[oid] = self.store.sum_filled_qty_for_order_id(oid)
-                seen_by_oid[oid] = Decimal("0")
-            prev_seen = seen_by_oid[oid]
-            seen_by_oid[oid] = prev_seen + qty
-            # Skip trades whose cumulative qty is already covered by pre-migration fills for this order_id
-            if seen_by_oid[oid] <= recorded_by_oid[oid]:
-                continue
-            eff_qty = min(qty, seen_by_oid[oid] - recorded_by_oid[oid])
-            if eff_qty <= 0:
-                continue
+    async def _audit_history(self, now: datetime) -> None:
+        """Advance the restart cursor only after verifying already-settled executions."""
+        cursor = self.store.get_kv("history_from")
+        if not cursor or self._recovery_error:
+            return
+        start = datetime.fromisoformat(cursor)
+        if now - start < timedelta(days=1):
+            return
+        cutoff = now - timedelta(minutes=2)
+        if self._order_meta:
+            trades = await asyncio.to_thread(self._fetch_offline_rest_trades, start)
+            if self._stopping or self._store_closed or self._recovery_error:
+                return
+            for cid, tr, _ in self._missing_trades(trades, start):
+                if tr["ts"] < cutoff:
+                    self._recovery_error = True
+                    self.publisher.append_action("history_unverified", {"client_order_id": cid})
+                    self._cancel_entries()
+                    return
+            # An unacknowledged order cannot be joined to trades by venue ID.
+            for row in self.store.load_orders(["OPEN", "SUBMITTED", "ACCEPTED", "PARTIALLY_FILLED"]):
+                if not row["order_id"] and datetime.fromisoformat(row["created_at"]) < cutoff:
+                    return
+        self.store.set_kv("history_from", cutoff.isoformat())
+        self.store.commit()
 
-            comm_asset = str(tr.get("commission_asset", "")).upper()
-            raw_comm = Decimal(str(tr.get("commission", "0")))
-            fee = (
-                raw_comm * eff_qty / qty
-                if (comm_asset == self.apg_config.instrument.quote_currency and qty > 0)
-                else Decimal("0")
-            )
-            coid = order_id_to_coid.get(oid, f"REST-{oid}")
-            meta = order_id_to_meta.get(oid, {})
+    def _apply_offline_trade(self, cid: str, oid: str, tid: str, ts: datetime, side: str,
+                             px: Decimal, qty: Decimal, fee: Decimal, source: str) -> None:
+        meta = self._order_meta[cid]
+        buy = side == "BUY"
+        if buy:
+            allocations = [(None, qty)]
+        else:
+            _, allocations, remaining = self._plan_exit(meta, px, qty, ts)
+            if remaining:
+                self._recovery_error = True
+                raise ValueError("Offline sell exceeds attributable inventory")
+        for lid, take in allocations:
+            fill = Fill(ts=ts, client_order_id=cid, order_id=cid, side=Side(side), price=px, qty=take,
+                        fee=fee * take / qty, kind=meta["kind"], level=meta.get("level"),
+                        entry_spacing=meta.get("entry_spacing"), lot_id=lid)
+            lot = self.core.on_fill(fill)
+            self.store.upsert_lot(lot)
+            self.store.insert_fill(ts=ts, side=side, price=px, qty=take, fee=fill.fee, client_order_id=cid,
+                                   order_id=oid, kind=fill.kind.value, level=fill.level, lot_id=lot.lot_id,
+                                   entry_spacing=fill.entry_spacing, trade_id=tid)
+        self._checkpoint()
+        self.store.commit()
+        self._drain_core_events()
+        self.publisher.append_action("offline_fill_reconciled", {
+            "source": source, "side": side, "trade_id": tid, "order_id": oid, "qty": str(qty),
+        })
 
-            if side == "SELL" and lot_qty > ex_qty:
-                primary_lids, fallback_lids = self._candidate_exit_lot_ids(meta, px, eff_qty)
-                rem = min(eff_qty, lot_qty - ex_qty)
-                applied_lids: list[str] = []
-                for lid in primary_lids + fallback_lids:
-                    if rem <= 0:
-                        break
-                    lot_obj = self.core.ledger.lots.get(lid)
-                    if lot_obj is None or lot_obj.remaining_qty <= 0:
-                        continue
-                    if lot_obj.entry_time is not None and ts < lot_obj.entry_time:
-                        continue
-                    take = min(lot_obj.remaining_qty, rem)
-                    alloc_fee = fee * take / eff_qty if eff_qty > 0 else Decimal("0")
-                    fill = Fill(
-                        ts=ts,
-                        client_order_id=coid,
-                        side=Side.SELL,
-                        price=px,
-                        qty=take,
-                        fee=alloc_fee,
-                        kind=OrderKind.EXIT,
-                        lot_id=lid,
-                        order_id=oid,
-                    )
-                    updated = self.core.on_fill(fill)
-                    if updated is not None:
-                        self.store.upsert_lot(updated)
-                    self.store.insert_fill(
-                        ts=ts,
-                        side="SELL",
-                        price=px,
-                        qty=take,
-                        fee=alloc_fee,
-                        client_order_id=coid,
-                        order_id=oid,
-                        kind="EXIT",
-                        lot_id=lid,
-                        trade_id=trade_id,
-                    )
-                    applied_lids.append(lid)
-                    rem -= take
-
-                if applied_lids:
-                    recorded_by_oid[oid] += eff_qty - rem
-                    reconciled += 1
-                    self.publisher.append_action(
-                        "offline_fill_reconciled",
-                        {
-                            "source": "binance_rest_userTrades",
-                            "side": "SELL",
-                            "trade_id": trade_id,
-                            "order_id": oid,
-                            "price": str(px),
-                            "qty": str(eff_qty - rem),
-                            "fee": str(fee),
-                            "lot_ids": applied_lids,
-                        },
-                    )
-                    self.log.info(
-                        f"Reconciled offline EXIT trade via REST trade_id={trade_id} order_id={oid}: "
-                        f"qty={eff_qty - rem} @ {px}, fee={fee}, lots={applied_lids}"
-                    )
-
-            elif side == "BUY" and ex_qty > lot_qty:
-                take = min(eff_qty, ex_qty - lot_qty)
-                fill = Fill(
-                    ts=ts,
-                    client_order_id=coid,
-                    side=Side.BUY,
-                    price=px,
-                    qty=take,
-                    fee=fee,
-                    kind=OrderKind.ENTRY,
-                    level=meta.get("level"),
-                    entry_spacing=meta.get("entry_spacing"),
-                    order_id=coid,
-                )
-                lot = self.core.on_fill(fill)
-                if lot is not None:
-                    self.store.upsert_lot(lot)
-                self.store.insert_fill(
-                    ts=ts,
-                    side="BUY",
-                    price=px,
-                    qty=take,
-                    fee=fee,
-                    client_order_id=coid,
-                    order_id=oid,
-                    kind="ENTRY",
-                    level=meta.get("level"),
-                    lot_id=lot.lot_id if lot else None,
-                    entry_spacing=meta.get("entry_spacing"),
-                    trade_id=trade_id,
-                )
-                recorded_by_oid[oid] += take
-                reconciled += 1
-                self.publisher.append_action(
-                    "offline_fill_reconciled",
-                    {
-                        "source": "binance_rest_userTrades",
-                        "side": "BUY",
-                        "trade_id": trade_id,
-                        "order_id": oid,
-                        "price": str(px),
-                        "qty": str(take),
-                        "fee": str(fee),
-                        "lot_id": lot.lot_id if lot else None,
-                    },
-                )
-                self.log.info(
-                    f"Reconciled offline ENTRY trade via REST trade_id={trade_id} order_id={oid}: "
-                    f"qty={take} @ {px}, lot={lot.lot_id if lot else None}"
-                )
-
-        if reconciled:
-            self._persist_anchor_if_changed()
-            self.store.commit()
-            self._drain_core_events()
+    def _plan_exit(
+        self, meta: dict[str, Any], px: Decimal, qty: Decimal, ts: datetime,
+    ) -> tuple[tuple[str, ...], list[tuple[str, Decimal]], Decimal]:
+        """Plan the entire execution before touching any lot or claiming its trade ID."""
+        primary, fallback = self._candidate_exit_lot_ids(meta, px, qty)
+        allocations = []
+        remaining = qty
+        for lid in primary + fallback:
+            lot = self.core.ledger.lots.get(lid)
+            if lot and lot.entry_time <= ts and lot.remaining_qty > 0:
+                take = min(remaining, lot.remaining_qty)
+                allocations.append((lid, take))
+                remaining -= take
+                if remaining == 0:
+                    break
+        return primary, allocations, remaining
 
     def _candidate_exit_lot_ids(
         self,
@@ -795,15 +766,30 @@ class APGNautilusStrategy(Strategy):
             return
         self._replaying_history = False
         self._finalize_warmup()
+        for bar in sorted(self._startup_bars, key=lambda b: b.ts_event):
+            if bar.bar_type == self._bar_ind_type:
+                self._feed_indicator_bar(bar)
+        self._startup_bars.clear()
 
     def _finalize_warmup(self) -> None:
+        previous = None
+        if self._history_core is not None:
+            previous, self.core = self.core, self._history_core
+            self._history_core = None
         # Reset stateful rate/guard windows polluted by historical bar replay
         self.core.fill_rate.reset()
         self.core.reset_price_window()
         self.core._last_delta_update_ts = None
         # Discard historical events so they don't pollute strategy_events/actions.jsonl
         self.core.drain_events()
-        self._persist_anchor_if_changed()
+        if previous is not None:
+            self.core.ledger = previous.ledger
+            self.core.vip = previous.vip
+            TradingCheckpoint.capture(previous).restore(self.core, same_config=True)
+            if previous.anchor_price is not None:
+                self.core.anchor_price = previous.anchor_price
+            self._restore_window(self.clock.utc_now())
+        self._checkpoint()
         if not self._store_closed:
             self.store.commit()
         if self.core.warmup_ready and not self._warmup_announced:
@@ -831,7 +817,7 @@ class APGNautilusStrategy(Strategy):
         self._drain_core_events()
 
     def on_historical_data(self, data: Any) -> None:
-        if isinstance(data, NTBar) and data.bar_type == self._bar_ind_type:
+        if self._replaying_history and isinstance(data, NTBar) and data.bar_type == self._bar_ind_type:
             self._historical_bars_seen += 1
             self._feed_indicator_bar(data, is_history=True)
 
@@ -841,6 +827,13 @@ class APGNautilusStrategy(Strategy):
         bid_f = bid_obj.as_double() if hasattr(bid_obj, "as_double") else float(bid_obj)
         ask_f = ask_obj.as_double() if hasattr(ask_obj, "as_double") else float(ask_obj)
         ts_ns = tick.ts_event
+        if bid_f <= 0 or ask_f <= bid_f:
+            self._last_quote_at = None
+            return
+        tick_time = _ns_to_dt(ts_ns)
+        if self._last_quote_at is not None and tick_time < self._last_quote_at:
+            return
+        self._last_quote_at = tick_time
         price_changed = (bid_f != self._last_quote_bid_f) or (ask_f != self._last_quote_ask_f)
         ts: datetime | None = None
 
@@ -875,11 +868,20 @@ class APGNautilusStrategy(Strategy):
     def on_bar(self, bar: NTBar) -> None:
         # BacktestEngine does not serve request_bars callbacks; clear replay gate on first live bar
         # when no historical bars were delivered.
-        if self._replaying_history and self._historical_bars_seen == 0:
+        if not self._live_account and self._replaying_history and self._historical_bars_seen == 0:
             self._replaying_history = False
 
         ts_close = _ns_to_dt(bar.ts_event)
-        self._last_price = Decimal(str(bar.close))
+        if bar.bar_type == self._bar_1m_type:
+            if self._last_minute_at is not None and ts_close <= self._last_minute_at:
+                return
+            self._last_minute_at = ts_close
+        if self._live_account and self._replaying_history:
+            if bar.bar_type == self._bar_ind_type:
+                self._startup_bars.append(bar)
+            return
+        if self._last_quote_at is None or self._last_quote_at < ts_close:
+            self._last_price = Decimal(str(bar.close))
 
         if bar.bar_type == self._bar_ind_type:
             self._feed_indicator_bar(bar, is_history=self._replaying_history)
@@ -909,12 +911,17 @@ class APGNautilusStrategy(Strategy):
             close=float(bar.close),
             volume=float(bar.volume),
         )
-        self.core.on_indicator_bar(apg_bar, ts_close=ts_close)
+        if self._last_indicator_at is not None and ts_close <= self._last_indicator_at:
+            return
+        self._last_indicator_at = ts_close
+        core = self._history_core if is_history and self._history_core is not None else self.core
+        core.on_indicator_bar(apg_bar, ts_close=ts_close)
         if is_history:
             # Never emit historical indicator events or flip RUNNING during replay
-            self.core.drain_events()
+            core.drain_events()
             return
-        self._persist_anchor_if_changed()
+        self._checkpoint()
+        self.store.commit()
         if self.core.warmup_ready and not self._warmup_announced:
             self._announce_warmup_ready()
 
@@ -960,6 +967,7 @@ class APGNautilusStrategy(Strategy):
     def _refresh_control(self, *, initial: bool = False) -> None:
         ctrl = self.publisher.read_control_strict()
         if ctrl is None:
+            self._pause_buy = True
             self._record_rolling(self._error_ts)
             now = datetime.now(timezone.utc)
             if self._last_control_err_ts is None or (now - self._last_control_err_ts) >= timedelta(seconds=60):
@@ -1000,9 +1008,12 @@ class APGNautilusStrategy(Strategy):
             return
         now = self.clock.utc_now()
         self._refresh_control()
+        self._schedule_cost_sync()
         if self.core.warmup_ready and not self._replaying_history:
             self._step_cycle(now)
         else:
+            if self._live_account:
+                self._cancel_entries()
             self._publish_snapshot()
 
     def _schedule_resync(self, ts: datetime) -> None:
@@ -1033,6 +1044,8 @@ class APGNautilusStrategy(Strategy):
 
     # ------------------------------------------------------------------ fills & order events
     def on_order_accepted(self, event: OrderAccepted) -> None:
+        if not self._owns(event) or self._store_closed:
+            return
         coid = event.client_order_id.value
         self._release_pending_submit(coid)
         order = self.cache.order(event.client_order_id)
@@ -1045,6 +1058,10 @@ class APGNautilusStrategy(Strategy):
             return
         meta = self._order_meta.get(coid)
         if meta:
+            if event.venue_order_id:
+                meta["venue_id"] = event.venue_order_id.value
+            if self._stopping and order is not None and not getattr(order, 'is_pending_cancel', False):
+                self._try_cancel_entry(order)
             key = self._slot_key_from_meta(meta)
             if key:
                 self._reject_backoff.pop(key, None)
@@ -1055,6 +1072,8 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         coid = event.client_order_id.value
+        if not self._owns(event) or self._store_closed:
+            return
         self._release_pending_submit(coid)
         trade_id = event.trade_id.value if getattr(event, "trade_id", None) is not None else None
         if trade_id is not None and not self._store_closed and self.store.has_fill_trade(coid, trade_id):
@@ -1062,10 +1081,9 @@ class APGNautilusStrategy(Strategy):
             return
 
         order = self.cache.order(event.client_order_id)
-        meta = self._order_meta.get(coid)
-        if meta is None and order is not None:
-            meta = _parse_tags(list(order.tags) if order.tags else None)
-        meta = meta or {}
+        meta = self._order_meta[coid]
+        if event.venue_order_id:
+            meta["venue_id"] = event.venue_order_id.value
 
         ts = _ns_to_dt(event.ts_event)
         px = Decimal(str(event.last_px))
@@ -1077,6 +1095,8 @@ class APGNautilusStrategy(Strategy):
             if comm_ccy == self.apg_config.instrument.quote_currency:
                 fee = comm_val
             elif comm_val != 0:
+                oid = event.venue_order_id.value if event.venue_order_id else coid
+                self._queue_fee(oid, trade_id or str(event.ts_event), ts, comm_ccy, comm_val)
                 self.publisher.append_action(
                     "non_quote_commission",
                     {
@@ -1096,6 +1116,8 @@ class APGNautilusStrategy(Strategy):
         )
         ord_status = "FILLED" if (order is not None and order.is_closed) else "PARTIALLY_FILLED"
 
+        if ord_status == "FILLED":
+            self._stop_pending.discard(coid)
         key = self._slot_key_from_meta(meta)
         if key:
             self._reject_backoff.pop(key, None)
@@ -1135,6 +1157,7 @@ class APGNautilusStrategy(Strategy):
                 self.store.update_order_status(
                     coid, ord_status, order_id=order_id_str, filled_quantity=cum_filled, updated_at=ts
                 )
+                self._checkpoint()
                 self.store.commit()
             self.publisher.append_action(
                 "fill_buy",
@@ -1150,18 +1173,30 @@ class APGNautilusStrategy(Strategy):
                 },
             )
         else:
-            primary_lids, fallback_lids = self._candidate_exit_lot_ids(meta, px, qty)
+            primary_lids, allocations, rem = self._plan_exit(meta, px, qty, ts)
+            if rem > 0:
+                self._recovery_error = True
+                self._record_rolling(self._error_ts)
+                payload = {
+                    "client_order_id": coid,
+                    "unallocated_qty": str(rem),
+                    "trade_id": trade_id,
+                    "fill_qty": str(qty),
+                    "price": str(px),
+                    "lot_ids": list(primary_lids),
+                }
+                if not self._store_closed:
+                    self.store.insert_event(ts, "sell_fill_unallocated", payload)
+                self.publisher.append_action("sell_fill_unallocated", payload)
+                self.log.error(f"Unallocated SELL fill remainder: {payload}")
+                self.store.commit()
+                self._cancel_entries()
+                self._publish_snapshot()
+                return
             primary_set = set(primary_lids)
-            rem = qty
             applied_lids: list[str] = []
             reallocated_lids: list[str] = []
-            for lid in primary_lids + fallback_lids:
-                if rem <= 0:
-                    break
-                lot_obj = self.core.ledger.lots.get(lid)
-                if lot_obj is None or lot_obj.remaining_qty <= 0:
-                    continue
-                take = min(lot_obj.remaining_qty, rem)
+            for lid, take in allocations:
                 alloc_fee = fee * take / qty if qty > 0 else Decimal("0")
                 fill = Fill(
                     ts=ts,
@@ -1193,7 +1228,6 @@ class APGNautilusStrategy(Strategy):
                 applied_lids.append(lid)
                 if primary_set and lid not in primary_set:
                     reallocated_lids.append(lid)
-                rem -= take
             if reallocated_lids:
                 payload = {
                     "client_order_id": coid,
@@ -1209,23 +1243,11 @@ class APGNautilusStrategy(Strategy):
                     self.log.warning(f"SELL fill reallocated to remaining open lots: {payload}")
                 except Exception:
                     pass
-            if rem > 0:
-                self._record_rolling(self._error_ts)
-                payload = {
-                    "client_order_id": coid,
-                    "unallocated_qty": str(rem),
-                    "fill_qty": str(qty),
-                    "price": str(px),
-                    "lot_ids": list(primary_lids),
-                }
-                if not self._store_closed:
-                    self.store.insert_event(ts, "sell_fill_unallocated", payload)
-                self.publisher.append_action("sell_fill_unallocated", payload)
-                self.log.error(f"Unallocated SELL fill remainder: {payload}")
             if not self._store_closed:
                 self.store.update_order_status(
                     coid, ord_status, order_id=order_id_str, filled_quantity=cum_filled, updated_at=ts
                 )
+                self._checkpoint()
                 self.store.commit()
             self.publisher.append_action(
                 "fill_sell",
@@ -1247,6 +1269,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_denied(self, event: OrderDenied) -> None:
         coid = event.client_order_id.value
+        self._stop_pending.discard(coid)
         self._release_pending_submit(coid)
         reason_str = str(event.reason)
         self._record_rolling(self._error_ts)
@@ -1285,6 +1308,7 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         coid = event.client_order_id.value
+        self._stop_pending.discard(coid)
         self._release_pending_submit(coid)
         reason_str = str(event.reason)
         due_po = bool(getattr(event, "due_post_only", False))
@@ -1327,9 +1351,9 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         coid = event.client_order_id.value
+        self._stop_pending.discard(coid)
         self._release_pending_submit(coid)
         ts = _ns_to_dt(event.ts_event)
-        self._order_meta.pop(coid, None)
         if not self._store_closed:
             order = self.cache.order(event.client_order_id)
             cum_filled = Decimal(str(order.filled_qty)) if order is not None else None
@@ -1343,9 +1367,9 @@ class APGNautilusStrategy(Strategy):
 
     def on_order_expired(self, event: OrderExpired) -> None:
         coid = event.client_order_id.value
+        self._stop_pending.discard(coid)
         self._release_pending_submit(coid)
         ts = _ns_to_dt(event.ts_event)
-        self._order_meta.pop(coid, None)
         if not self._store_closed:
             order = self.cache.order(event.client_order_id)
             cum_filled = Decimal(str(order.filled_qty)) if order is not None else None
@@ -1357,6 +1381,7 @@ class APGNautilusStrategy(Strategy):
     # ------------------------------------------------------------------ core cycle
     def _exchange_position_qty(self) -> tuple[Decimal, Decimal]:
         positions = self.cache.positions_open(instrument_id=self.instrument_id)
+        self._short_position = any(not p.is_long for p in positions)
         if not positions:
             return Decimal("0"), Decimal("0")
         qty = Decimal("0")
@@ -1369,6 +1394,72 @@ class APGNautilusStrategy(Strategy):
         avg = cost / qty if qty > 0 else Decimal("0")
         return qty, avg
 
+    def _queue_fee(self, oid: str, tid: str, ts: datetime, asset: str, cost: Decimal) -> None:
+        if self.store.add_cost(f"fee:{oid}:{tid}", ts, asset, cost, None):
+            self._cost_ready = False
+            self._cost_sync_at = 0.0
+
+    def _schedule_cost_sync(self) -> None:
+        if not self._live_account or self._loop is None or self._stopping:
+            return
+        if self._cost_task is not None and not self._cost_task.done():
+            return
+        if time.monotonic() >= self._cost_sync_at:
+            self._cost_task = self._loop.create_task(self._sync_costs())
+
+    async def _sync_costs(self) -> None:
+        # HTTP runs off-loop. Keep all SQLite and ledger writes on the strategy loop.
+        try:
+            now = self.clock.utc_now()
+            await self._audit_history(now)
+            if self._store_closed or self._stopping or self._recovery_error:
+                return
+            quote = self.apg_config.instrument.quote_currency
+            cursor = self.store.get_kv("funding_from")
+            start = datetime.fromisoformat(cursor) if cursor else min(
+                (lot.entry_time for lot in self.core.ledger.lots.values()), default=now
+            )
+            if start < now:
+                rows = await asyncio.to_thread(fetch_funding, self._symbol, self._env_name, start)
+                if self._store_closed or self._stopping or self._recovery_error:
+                    return
+                for row in rows:
+                    if row["symbol"] != self._symbol or row["incomeType"] != "FUNDING_FEE":
+                        continue
+                    ts = datetime.fromtimestamp(int(row["time"]) / 1000, tz=timezone.utc)
+                    balances = self.store.lot_balances_at(ts)
+                    if not balances:
+                        continue
+                    cost = -Decimal(row["income"])
+                    if not cost.is_finite():
+                        raise ValueError("Invalid funding payment")
+                    valued = cost if row["asset"] == quote else None
+                    if self.store.add_cost(f"funding:{row['tranId']}", ts, row["asset"], cost, valued):
+                        if valued is not None:
+                            self.core.allocate_funding(valued, balances)
+                self._checkpoint()
+                self.store.set_kv("funding_from", (now - timedelta(hours=1)).isoformat())
+                self.store.commit()
+            for pending in self.store.pending_costs():
+                ts = datetime.fromisoformat(pending["ts"])
+                price = await asyncio.to_thread(fee_conversion_price, pending["asset"], quote, ts, self._env_name)
+                if self._store_closed or self._stopping:
+                    return
+                cost = Decimal(pending["cost"]) * price
+                if self.store.price_cost(pending["ref"], cost) and pending["ref"].startswith("funding:"):
+                    self.core.allocate_funding(cost, self.store.lot_balances_at(ts))
+                self._checkpoint()
+                self.store.commit()
+                self.publisher.append_action("cost_converted", {"ref": pending["ref"], "quote_cost": str(cost)})
+            self._cost_ready = not self.store.pending_costs()
+        except Exception as exc:
+            self._cost_ready = False
+            self.publisher.append_action("cost_sync_error", {"error": type(exc).__name__})
+        finally:
+            if not self._store_closed:
+                self.core.ledger.cash_costs = self.store.total_costs()
+                self._cost_sync_at = time.monotonic() + (300 if self._cost_ready else 30)
+
     def _refresh_exchange_margin_once(self, *, timeout_sec: float = 5.0) -> dict[str, Decimal] | None:
         """同步拉取一次账户级保证金（只应在 on_start 或后台线程调用，不能在行情/订单回调里阻塞）。"""
         if self.apg_config.instrument.margin_mode != "cross":
@@ -1376,9 +1467,11 @@ class APGNautilusStrategy(Strategy):
         err_msg: str | None = None
         try:
             data = fetch_account_margin(env_name=self._env_name, timeout_sec=timeout_sec)
+            if data is not None and self._live_account:
+                data.update(fetch_position_risk(self._symbol, self._env_name, timeout_sec))
         except Exception as exc:  # noqa: BLE001
             data = None
-            err_msg = str(exc)
+            err_msg = type(exc).__name__
         now_mono = time.monotonic()
         if data is not None:
             with self._exchange_margin_lock:
@@ -1484,44 +1577,68 @@ class APGNautilusStrategy(Strategy):
 
         open_buy_qty = Decimal("0")
         open_buy_notional = Decimal("0")
-        for o in self.cache.orders_open(instrument_id=self.instrument_id):
+        working = self._working_orders()
+        external = any(not self._owns(o) for o in working)
+        if external != self._external_orders:
+            self.publisher.append_action("external_orders_changed", {"present": external})
+        self._external_orders = external
+        self._reconcile_ok = (self._reconcile_ok and not self._short_position
+                              and not self._recovery_error)
+        counted = set()
+        for o in working:
             if o.side == OrderSide.BUY and not o.is_reduce_only:
-                if getattr(o, "is_pending_cancel", False):
-                    continue
                 rem = Decimal(str(o.leaves_qty))
-                px = Decimal(str(o.price)) if o.price is not None else mark
+                px = Decimal(str(o.price)) if getattr(o, "price", None) is not None else mark
                 open_buy_qty += rem
                 open_buy_notional += rem * px
+                counted.add(o.client_order_id.value)
+        for cid, notional in self._pending_buy_notional.items():
+            if cid not in counted:
+                open_buy_qty += self._pending_submit_qty[cid]
+                open_buy_notional += notional
 
+        inst = self.apg_config.instrument
         equity = self.core.ledger.equity(self.apg_config.initial_equity, mark)
-        lev = Decimal(self.apg_config.instrument.leverage)
-        notional = pos_qty * mark
-        # Deduct BOTH open position margin AND resting entry buy initial margin
-        shadow_avail = max(Decimal("0"), equity - (notional + open_buy_notional) / lev)
-        _ex_total, ex_free = self._exchange_account_balances()
+        shadow_avail = equity - (pos_qty * mark + open_buy_notional) / Decimal(inst.leverage)
+        ex_total, ex_free = self._exchange_account_balances()
+        self._account_ready = ex_free is not None and ex_total is not None and ex_total > 0
         avail = min(shadow_avail, ex_free) if ex_free is not None else shadow_avail
-
-        liq = (
-            isolated_long_liquidation_price(
-                avg_px,
-                self.apg_config.instrument.leverage,
-                self.apg_config.instrument.maintenance_margin_rate,
-            )
-            if pos_qty > 0 and avg_px > 0
-            else None
-        )
+        collateral = None
+        if inst.margin_mode == "cross":
+            margin = self._exchange_margin_from_rest()
+            if margin is None or "maintenance" not in margin:
+                self._account_ready = False
+                collateral = equity - pos_qty * (mark - avg_px)
+            else:
+                if self._live_account and margin.get("venue_qty") != ex_qty:
+                    self._account_ready = False
+                other_maintenance = max(Decimal("0"), margin["maintenance"] - margin.get("venue_maintenance", Decimal("0")))
+                upnl = margin.get("venue_upnl", pos_qty * (mark - avg_px))
+                collateral = margin["total_margin_balance"] - other_maintenance - upnl
+            liq = cross_long_liquidation_price(pos_qty, pos_qty * avg_px, collateral, inst.maintenance_margin_rate)
+            if margin and pos_qty > 0 and margin.get("venue_qty") == pos_qty and "venue_liq" in margin:
+                liq = margin["venue_liq"]
+        else:
+            liq = (isolated_long_liquidation_price(avg_px, inst.leverage, inst.maintenance_margin_rate)
+                   if pos_qty > 0 and avg_px > 0 else None)
 
         return AccountState(
-            equity=equity,
-            available_margin=avail,
-            position_qty=pos_qty,
-            avg_entry_price=avg_px,
-            mark_price=mark,
-            liquidation_price=liq,
-            open_buy_qty=open_buy_qty,
-            open_buy_notional=open_buy_notional,
-            initial_equity=self.apg_config.initial_equity,
+            equity=equity, available_margin=avail, position_qty=pos_qty, avg_entry_price=avg_px,
+            mark_price=mark, liquidation_price=liq, open_buy_qty=open_buy_qty,
+            open_buy_notional=open_buy_notional, initial_equity=self.apg_config.initial_equity,
+            cross_collateral=collateral,
         )
+
+    def _fresh_market(self, now: datetime) -> bool:
+        risk = self.apg_config.risk
+        for last, seconds in (
+            (self._last_quote_at, risk.max_quote_age_sec),
+            (self._last_minute_at, 60 + risk.bar_grace_sec),
+            (self._last_indicator_at, 60 * self.apg_config.indicators.timeframe_minutes + risk.bar_grace_sec),
+        ):
+            if last is None or not -2 <= (now - last).total_seconds() <= seconds:
+                return False
+        return True
 
     def _step_cycle(self, now: datetime) -> None:
         if self._stopping or self._replaying_history:
@@ -1557,24 +1674,34 @@ class APGNautilusStrategy(Strategy):
             return
         mark = self._last_price or self.core.last_close
         if mark is None or mark <= 0:
+            self._cancel_entries()
             self._publish_snapshot()
             return
 
+        if self._live_account:
+            now = self.clock.utc_now()
+            self._refresh_control()
+        self._preflight_reasons = []
+        fresh = not self._live_account or self._fresh_market(now)
         account = self._build_account_state(mark)
         self.core.evaluate_risk(
             account=account,
             reconcile_ok=self._reconcile_ok,
-            data_ok=True,
+            data_ok=fresh and not self._external_orders and (not self._live_account or (self._account_ready and self._cost_ready)),
             ts=now,
         )
         intents = self.core.desired_intents()
         if self._pause_buy:
             intents = [i for i in intents if i.kind is OrderKind.EXIT]
 
+        self._checkpoint()
+        self.store.commit()
         if not self._dry_run:
-            self._sync_orders(intents, now)
+            if fresh and self._reconcile_ok:
+                self._sync_orders(intents, now)
+            else:
+                self._cancel_entries()
 
-        self._persist_anchor_if_changed()
         self._drain_core_events()
         self._maybe_record_account_snapshot(now, account)
         self._maybe_log_health(now, account)
@@ -1633,7 +1760,7 @@ class APGNautilusStrategy(Strategy):
         self._last_health_log_ts = now
 
     def _sync_orders(self, intents: list[OrderIntent], now: datetime) -> None:
-        if self._instrument is None or self._stopping:
+        if self._dry_run or self._instrument is None or self._stopping:
             return
         tick = self.apg_config.instrument.tick_size
         step = self.apg_config.instrument.step_size
@@ -1649,10 +1776,15 @@ class APGNautilusStrategy(Strategy):
             self.cache.orders_open(instrument_id=self.instrument_id),
             key=lambda o: o.client_order_id.value,
         )
-        desired_entries = [i for i in intents if i.kind is OrderKind.ENTRY]
+        foreign = [o for o in open_orders if not self._owns(o)]
+        open_orders = [o for o in open_orders if self._owns(o)]
+        desired_entries = [] if foreign else [i for i in intents if i.kind is OrderKind.ENTRY]
         desired_exits = [i for i in intents if i.kind is OrderKind.EXIT]
 
         inflight_entry_lvls, inflight_exit_keys, inflight_sell_qty = self._collect_inflight_and_prune_pending()
+        if self._recovery_error:
+            self._cancel_entries()
+            return
 
         # ---- Entries keyed by level (2-phase cancel-then-wait: never overlap PENDING_CANCEL + new order)
         existing_entries: dict[int, list[Any]] = {}
@@ -1672,14 +1804,15 @@ class APGNautilusStrategy(Strategy):
             if lvl is not None:
                 existing_entries.setdefault(int(lvl), []).append(o)
             else:
-                self.cancel_order(o)
+                self._try_cancel_entry(o)
 
         desired_lvls = {i.level for i in desired_entries if i.level is not None}
         for lvl, orders in existing_entries.items():
             if lvl not in desired_lvls:
                 for o in orders:
-                    self.cancel_order(o)
+                    self._try_cancel_entry(o)
 
+        new_entries = []
         for intent in desired_entries:
             lvl = intent.level or 0
             key = f"E:{lvl}"
@@ -1705,7 +1838,7 @@ class APGNautilusStrategy(Strategy):
             orders = existing_entries.get(lvl, [])
             keep = orders[0] if orders else None
             for dup in orders[1:]:
-                self.cancel_order(dup)
+                self._try_cancel_entry(dup)
             if keep is not None:
                 # Never replace a partially filled order; let it rest and complete
                 if Decimal(str(getattr(keep, "filled_qty", 0))) > 0:
@@ -1719,10 +1852,32 @@ class APGNautilusStrategy(Strategy):
                 if recently_mod:
                     continue
                 # Phase 1 only: cancel old order and wait for OrderCanceled before submitting replacement
-                self.cancel_order(keep)
+                self._try_cancel_entry(keep)
                 self._last_modify_ts[key] = now
                 continue
+            if self._valid_limit(intent, px):
+                new_entries.append((intent, px))
+
+        # Preflight the entire selected batch, including all working and pending cancels
+        # in the account baseline. Prefer the nearer safe prefix if funds are limited.
+        if new_entries and (self._live_account or self.core.risk_engine.last_inputs is not None):
+            qty = sum((i.qty for i, _ in new_entries), Decimal("0"))
+            value = sum((i.qty * p for i, p in new_entries), Decimal("0"))
+            while new_entries:
+                reasons = self.core.risk_engine.preflight(qty, value)
+                if not reasons:
+                    break
+                self._preflight_reasons = reasons
+                dropped, price = new_entries.pop()
+                qty -= dropped.qty
+                value -= dropped.qty * price
+        for intent, px in new_entries:
+            if self._recovery_error:
+                break
             self._submit_limit(intent, px, now)
+
+        if self._recovery_error:
+            return
 
         # ---- Exits keyed by lot_ids tuple (2-phase cancel-then-wait + partial-fill protection)
         def _exit_key(i: OrderIntent) -> tuple[str, ...]:
@@ -1730,7 +1885,6 @@ class APGNautilusStrategy(Strategy):
 
         existing_exits: dict[tuple[str, ...], list[Any]] = {}
         pending_exit_keys: set[tuple[str, ...]] = set(inflight_exit_keys)
-        unmapped_exits: list[Any] = []
         for o in open_orders:
             if o.side != OrderSide.SELL:
                 continue
@@ -1746,31 +1900,6 @@ class APGNautilusStrategy(Strategy):
             if lids:
                 existing_exits.setdefault(tuple(lids), []).append(o)
             else:
-                unmapped_exits.append(o)
-
-        # Adopt reconciled tagless SELL orders (e.g. after restart) by matching (price, leaves_qty)
-        for o in unmapped_exits:
-            o_px = Decimal(str(o.price)) if o.price is not None else None
-            o_qty = Decimal(str(o.leaves_qty))
-            matched_key: tuple[str, ...] | None = None
-            for intent in desired_exits:
-                key = _exit_key(intent)
-                if key in existing_exits or key in pending_exit_keys:
-                    continue
-                if o_px == intent.price and o_qty == intent.qty:
-                    matched_key = key
-                    break
-            if matched_key is not None:
-                existing_exits.setdefault(matched_key, []).append(o)
-                self._order_meta[o.client_order_id.value] = {
-                    "kind": OrderKind.EXIT,
-                    "lot_ids": matched_key,
-                    "lot_id": matched_key[0] if matched_key else None,
-                }
-                self.log.info(
-                    f"Adopted reconciled EXIT order {o.client_order_id.value} @ {o_px} qty={o_qty} for lots={matched_key}"
-                )
-            else:
                 self.cancel_order(o)
 
         desired_keys = {_exit_key(i) for i in desired_exits}
@@ -1783,7 +1912,7 @@ class APGNautilusStrategy(Strategy):
         # never submit ReduceOnly SELL orders exceeding actual exchange long position.
         ex_pos_qty, _ = self._exchange_position_qty()
         existing_sell_qty = sum(
-            (Decimal(str(o.leaves_qty)) for k, os_ in existing_exits.items() if k in desired_keys for o in os_),
+            (Decimal(str(o.leaves_qty)) for o in open_orders + foreign if o.side == OrderSide.SELL),
             Decimal("0"),
         ) + inflight_sell_qty
         remaining_sellable = max(Decimal("0"), ex_pos_qty - existing_sell_qty)
@@ -1887,6 +2016,12 @@ class APGNautilusStrategy(Strategy):
                 and (now_mono - submit_ts) >= self._pending_submit_ttl_sec
                 and not (cached is not None and getattr(cached, "is_inflight", False))
             ):
+                if self._live_account:
+                    # Lost acknowledgements are not evidence of cancellation.
+                    self._recovery_error = True
+                    self._pending_submit_ts.pop(coid, None)
+                    self.publisher.append_action("submit_unverified", {"client_order_id": coid})
+                    continue
                 self._release_pending_submit(coid)
                 self.publisher.append_action(
                     "pending_submit_expired",
@@ -1914,9 +2049,33 @@ class APGNautilusStrategy(Strategy):
         self._pending_submit_slots.pop(coid, None)
         self._pending_submit_ts.pop(coid, None)
         self._pending_submit_qty.pop(coid, None)
+        self._pending_buy_notional.pop(coid, None)
+
+    def _valid_limit(self, intent: OrderIntent, price: Decimal) -> bool:
+        inst = self.apg_config.instrument
+        if price <= 0 or intent.qty <= 0 or price % inst.tick_size or intent.qty % inst.step_size:
+            return False
+        for attr, value in (("price_increment", price), ("size_increment", intent.qty)):
+            increment = getattr(self._instrument, attr, None)
+            if increment is not None and value % Decimal(str(increment)):
+                return False
+        if intent.kind is OrderKind.ENTRY:
+            minimum = getattr(self._instrument, "min_notional", None)
+            min_qty = getattr(self._instrument, "min_quantity", None)
+            if minimum is not None and price * intent.qty < minimum.as_decimal():
+                return False
+            if min_qty is not None and intent.qty < Decimal(str(min_qty)):
+                return False
+            if intent.qty < inst.min_qty or price * intent.qty < inst.min_notional:
+                return False
+            if price > self.core._cap_anchor(price):
+                return False
+        return True
 
     def _submit_limit(self, intent: OrderIntent, price: Decimal, now: datetime) -> None:
-        if self._instrument is None:
+        if self._dry_run or self._stopping or self._recovery_error or self._instrument is None:
+            return
+        if not self._valid_limit(intent, price):
             return
         side = OrderSide.BUY if intent.side is Side.BUY else OrderSide.SELL
         reduce_only = intent.kind is OrderKind.EXIT
@@ -1975,13 +2134,23 @@ class APGNautilusStrategy(Strategy):
         coid = order.client_order_id.value
         self._pending_submit_slots[coid] = slot_key
         self._pending_submit_ts[coid] = time.monotonic()
-        if intent.kind is OrderKind.EXIT:
-            self._pending_submit_qty[coid] = intent.qty
+        self._pending_submit_qty[coid] = intent.qty
+        if intent.kind is OrderKind.ENTRY:
+            self._pending_buy_notional[coid] = intent.qty * price
         try:
             self.submit_order(order)
-        except Exception:
-            self._release_pending_submit(coid)
-            raise
+        except Exception as exc:
+            if not self._live_account:
+                self._release_pending_submit(coid)
+                raise
+            # A transport exception cannot prove that the venue rejected the order.
+            self._recovery_error = True
+            self._record_rolling(self._error_ts)
+            self.publisher.append_action("submit_unverified", {
+                "client_order_id": coid, "error": type(exc).__name__,
+            })
+            self._cancel_entries()
+            return
         self.publisher.append_action(
             "order_submit",
             {
@@ -2018,7 +2187,9 @@ class APGNautilusStrategy(Strategy):
         eff_equity = (
             account.equity
             if account is not None
-            else (self.core.ledger.equity(self.apg_config.initial_equity, mark) if mark > 0 else self.apg_config.initial_equity)
+            else self.core.ledger.equity(self.apg_config.initial_equity, mark)
+            if mark > 0
+            else self.apg_config.initial_equity + self.core.ledger.realized_pnl - self.core.ledger.cash_costs
         )
         lev = Decimal(self.apg_config.instrument.leverage)
         ex_wallet, ex_free = self._exchange_account_balances()
@@ -2036,7 +2207,7 @@ class APGNautilusStrategy(Strategy):
                     self.apg_config.instrument.leverage,
                     self.apg_config.instrument.maintenance_margin_rate,
                 )
-                if eff_qty > 0 and eff_avg > 0
+                if self.apg_config.instrument.margin_mode == "isolated" and eff_qty > 0 and eff_avg > 0
                 else None
             )
         )
@@ -2064,7 +2235,7 @@ class APGNautilusStrategy(Strategy):
                         "client_order_id": o.client_order_id.value,
                         "kind": meta.get("kind").value if meta.get("kind") else ("EXIT" if o.is_reduce_only else "ENTRY"),
                         "side": "BUY" if o.side == OrderSide.BUY else "SELL",
-                        "price": str(o.price),
+                        "price": str(getattr(o, "price", None)),
                         "qty": str(o.leaves_qty),
                         "status": status_str,
                         "level": meta.get("level"),
@@ -2082,6 +2253,12 @@ class APGNautilusStrategy(Strategy):
             "reconcile_ok": self._reconcile_ok,
             "pause_buy": self._pause_buy,
             "risk_state": self.core.risk_state.value,
+            "external_orders": self._external_orders,
+            "preflight_reasons": self._preflight_reasons,
+            "shutdown_pending": sorted(self._stop_pending),
+            "history_unverified": self._recovery_error,
+            "costs_verified": self._cost_ready,
+            "account_ready": self._account_ready,
             "risk_reasons": list(self.core.last_risk_eval.reasons) if self.core.last_risk_eval else [],
             "market": {
                 "symbol": str(self.instrument_id),
@@ -2102,6 +2279,7 @@ class APGNautilusStrategy(Strategy):
             "account": {
                 "initial_equity": str(self.apg_config.initial_equity),
                 "equity": str(eff_equity),
+                "funding_and_converted_fees": str(self.core.ledger.cash_costs),
                 "realized_pnl": str(self.core.ledger.realized_pnl),
                 "unrealized_pnl": str(self.core.ledger.unrealized_pnl(mark)) if mark > 0 else "0",
                 "position_qty": str(eff_qty),

@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 from apg.core.config import APGConfig
+from apg.store.sqlite import SQLiteStore
+from nautilus.state import StateReader
 
 
 def build_node(
@@ -43,8 +45,19 @@ def build_node(
 
     from nautilus.strategy import APGNautilusConfig, APGNautilusStrategy
 
+    if env_mode not in ("testnet", "live"):
+        raise ValueError("Expected testnet or live")
     apg_cfg = APGConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
     instrument_id = InstrumentId.from_str(apg_cfg.instrument.symbol)
+    # The execution adapter can configure leverage before Strategy.on_start.
+    reader = StateReader(data_dir)
+    if reader.db_path.exists():
+        with SQLiteStore(reader.db_path, readonly=True) as store:
+            store.check_owner(env_mode, str(instrument_id), apg_cfg.strategy_id)
+            if store.get_kv("owner") is None:
+                previous = reader.read_snapshot() or {}
+                if previous.get("env", env_mode) != env_mode:
+                    raise RuntimeError("APG data directory was last used in a different environment")
     raw_sym = apg_cfg.instrument.symbol.split(".")[0].replace("-PERP", "")
     binance_sym = BinanceSymbol(raw_sym)
 
@@ -114,8 +127,8 @@ def build_node(
                     query_commission_rates=True,
                 ),
                 use_reduce_only=True,
-                futures_leverages={binance_sym: apg_cfg.instrument.leverage},
-                futures_margin_types={binance_sym: margin_type},
+                futures_leverages=None if dry_run else {binance_sym: apg_cfg.instrument.leverage},
+                futures_margin_types=None if dry_run else {binance_sym: margin_type},
                 max_retries=3,
                 retry_delay_initial_ms=500,
                 retry_delay_max_ms=5000,
@@ -137,6 +150,7 @@ def build_node(
             env_name=env_mode,
             warmup_days=warmup_days,
             dry_run=dry_run,
+            live_account=True,
         )
     )
     node.trader.add_strategy(strat)

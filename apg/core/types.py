@@ -82,7 +82,7 @@ class Fill:
     order_id: str | None = None
 
 
-_POW10_CACHE: dict[Decimal, bool] = {}
+_POW10_CACHE: dict[tuple[Decimal, int], bool] = {}
 
 
 def to_decimal(value: object) -> Decimal:
@@ -100,13 +100,15 @@ def to_decimal(value: object) -> Decimal:
 
 
 def _is_power_of_ten_step(step: Decimal) -> bool:
-    cached = _POW10_CACHE.get(step)
+    # Decimal equality ignores trailing zeros, quantize() does not.
+    key = (step, step.as_tuple().exponent)
+    cached = _POW10_CACHE.get(key)
     if cached is not None:
         return cached
     t = step.as_tuple()
     res = (not t.sign) and t.digits == (1,) and isinstance(t.exponent, int) and t.exponent <= 0
     if len(_POW10_CACHE) < 1024:
-        _POW10_CACHE[step] = res
+        _POW10_CACHE[key] = res
     return res
 
 

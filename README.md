@@ -80,8 +80,8 @@ export BINANCE_TESTNET_API_SECRET="..."
   --data-dir ./runtime/testnet
 ```
 
-- `--dry-run`：连接行情与账户但不提交订单。
-- `--env live`：币安经典 USD-M 合约账户实盘（单向持仓 + 逐仓）。
+- `--dry-run` 读取行情和账户，写本地状态，禁用提交订单、撤单、设置杠杆和切换保证金模式。请使用独立运行目录。
+- `--env live` 使用币安经典 USD-M 合约账户，要求单向持仓，逐仓或全仓由配置指定。升级与异常处理见[实盘保护和重启核对](nautilus/README.md#实盘保护和重启核对)。
 - 运行目录会生成 `apg.db`（SQLite WAL）、`state.latest.json`、`actions.jsonl`、`control.json` 和 `logs/`，均已被 `.gitignore` 忽略。
 
 ## 测试

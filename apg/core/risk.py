@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 from apg.core.config import GridConfig, InstrumentConfig, RiskConfig
@@ -20,6 +20,8 @@ class AccountState:
     open_buy_qty: Decimal = Decimal("0")
     open_buy_notional: Decimal = Decimal("0")
     initial_equity: Decimal = Decimal("0")
+    # Account-wide collateral net of maintenance on other positions.
+    cross_collateral: Decimal | None = None
 
 
 @dataclass(slots=True)
@@ -56,6 +58,15 @@ def isolated_long_liquidation_price(
     return entry_price * (Decimal("1") - Decimal("1") / Decimal(leverage) + mmr)
 
 
+def cross_long_liquidation_price(
+    qty: Decimal, cost: Decimal, collateral: Decimal, mmr: Decimal
+) -> Decimal | None:
+    """Estimate the long liquidation boundary with other instrument marks held flat."""
+    if qty <= 0:
+        return None
+    return max(Decimal("0"), (cost - collateral) / (qty * (1 - mmr)))
+
+
 class RiskEngine:
     def __init__(
         self,
@@ -67,12 +78,38 @@ class RiskEngine:
         self.grid = grid_config
         self.instrument = instrument
         self.last: RiskEvaluation | None = None
+        self.last_inputs: RiskInputs | None = None
         self._w_grid_max_f: float | None = None
         self._w_grid_max_d: Decimal = Decimal("0")
         self._liq_buf_f: float | None = None
         self._liq_buf_d: Decimal = Decimal("0")
 
+    def preflight(self, qty: Decimal, notional: Decimal) -> list[str]:
+        """Evaluate the incremental batch without changing the current risk state."""
+        inputs = self.last_inputs
+        if inputs is None:
+            return ["missing_account"]
+        acc = inputs.account
+        projected = replace(
+            acc,
+            available_margin=acc.available_margin - notional / Decimal(self.instrument.leverage),
+            open_buy_qty=acc.open_buy_qty + qty,
+            open_buy_notional=acc.open_buy_notional + notional,
+        )
+        ev = self._evaluate(replace(inputs, account=projected))
+        reasons = ev.reasons.copy() if ev.state in (RiskState.HIGH_RISK, RiskState.EMERGENCY) else []
+        if projected.available_margin < 0:
+            reasons.append("insufficient_margin")
+        if acc.position_qty * acc.mark_price + projected.open_buy_notional > acc.equity * self._w_grid_max_d:
+            reasons.append("grid_budget")
+        return reasons
+
     def evaluate(self, inputs: RiskInputs) -> RiskEvaluation:
+        self.last_inputs = inputs
+        self.last = self._evaluate(inputs)
+        return self.last
+
+    def _evaluate(self, inputs: RiskInputs) -> RiskEvaluation:
         acc = inputs.account
         equity = acc.equity
         mark = acc.mark_price
@@ -100,7 +137,14 @@ class RiskEngine:
             avg_full = (
                 acc.position_qty * acc.avg_entry_price + acc.open_buy_notional
             ) / total_qty
-            full_fill_liq = isolated_long_liquidation_price(avg_full, leverage, mmr)
+            if self.instrument.margin_mode == "cross":
+                collateral = acc.cross_collateral
+                if collateral is None:
+                    collateral = equity - acc.position_qty * (mark - acc.avg_entry_price)
+                full_fill_liq = cross_long_liquidation_price(total_qty, avg_full * total_qty, collateral, mmr)
+                assert full_fill_liq is not None
+            else:
+                full_fill_liq = isolated_long_liquidation_price(avg_full, leverage, mmr)
             lb = self.risk.full_fill_liq_buffer_atr
             if lb != self._liq_buf_f:
                 self._liq_buf_f = lb
@@ -118,6 +162,8 @@ class RiskEngine:
 
         if liq_distance_atr is not None and liq_distance_atr <= self.risk.liq_distance_emergency_atr:
             emergency.append("liq_distance")
+        if equity <= 0:
+            high_risk.append("nonpositive_equity")
         if not inputs.data_ok:
             high_risk.append("data_unavailable")
         if not inputs.reconcile_ok:
@@ -183,5 +229,4 @@ class RiskEngine:
             full_fill_liq_ok=full_fill_ok,
             buy_factor=buy_factor,
         )
-        self.last = evaluation
         return evaluation

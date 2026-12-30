@@ -29,6 +29,19 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _read_control(path: Path) -> dict[str, Any] | None:
+    """Fail-closed control reader: returns None if control.json exists but cannot be parsed."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and type(data.get("pause_buy")) is bool:
+            return data
+        return None
+    except FileNotFoundError:
+        return {"pause_buy": False}
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
 class StatePublisher:
     """Owned exclusively by the running APG bot process."""
 
@@ -57,20 +70,11 @@ class StatePublisher:
             fh.flush()
 
     def read_control_strict(self) -> dict[str, Any] | None:
-        """Fail-closed control reader: returns None if control.json exists but cannot be parsed."""
-        if not self.control_path.exists():
-            return {"pause_buy": False}
-        try:
-            data = json.loads(self.control_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-            return None
-        except (OSError, json.JSONDecodeError):
-            return None
+        return _read_control(self.control_path)
 
     def read_control(self) -> dict[str, Any]:
         data = self.read_control_strict()
-        return data if data is not None else {"pause_buy": False}
+        return data if data is not None else {"pause_buy": True}
 
 
 class StateReader:
@@ -110,12 +114,8 @@ class StateReader:
         return out
 
     def read_control(self) -> dict[str, Any]:
-        if not self.control_path.exists():
-            return {"pause_buy": False}
-        try:
-            return json.loads(self.control_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"pause_buy": False}
+        data = _read_control(self.control_path)
+        return data if data is not None else {"pause_buy": True}
 
     def update_control(self, **patch: Any) -> dict[str, Any]:
         cur = self.read_control()

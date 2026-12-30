@@ -1,9 +1,4 @@
-"""Minimal stdlib Binance USD-M Futures REST helper for authoritative offline fill reconciliation.
-
-Used only on startup when local SQLite open lots disagree with Binance live position
-and NautilusTrader's reconciliation skipped the symbol (e.g. because position & open
-orders are now both 0 after an offline TP fill).
-"""
+"""Read-only Binance USD-M account and reconciliation endpoints."""
 
 from __future__ import annotations
 
@@ -23,81 +18,100 @@ TESTNET_BASE_URL = "https://demo-fapi.binance.com"
 LIVE_BASE_URL = "https://fapi.binance.com"
 
 
-def fetch_user_trades(
-    *,
-    symbol: str,
-    env_name: str,
-    start_time: datetime | None = None,
-    limit: int = 1000,
-    timeout_sec: float = 10.0,
-) -> list[dict[str, Any]]:
-    """Query Binance USD-M Futures `GET /fapi/v1/userTrades` using env credentials.
-
-    Returns normalized trade dicts sorted ascending by `(time_ms, trade_id)`:
-    `{trade_id, order_id, side, price, qty, commission, commission_asset, ts}`.
-    Returns `[]` if credentials are not set (e.g. offline unit tests/backtests).
-    """
-    is_testnet = env_name == "testnet"
-    api_key = os.getenv("BINANCE_TESTNET_API_KEY" if is_testnet else "BINANCE_API_KEY")
-    api_secret = os.getenv("BINANCE_TESTNET_API_SECRET" if is_testnet else "BINANCE_API_SECRET")
-    if not api_key or not api_secret:
-        return []
-
-    base_url = TESTNET_BASE_URL if is_testnet else LIVE_BASE_URL
-    now = datetime.now(timezone.utc)
-    # Binance /fapi/v1/userTrades allows at most 7-day startTime window
-    max_lookback = now - timedelta(days=6, hours=23)
-    if start_time is not None:
-        eff_start = max(start_time, max_lookback)
-    else:
-        eff_start = now - timedelta(hours=24)
-
-    params: dict[str, Any] = {
-        "symbol": symbol,
-        "startTime": int(eff_start.timestamp() * 1000),
-        "limit": max(1, min(1000, int(limit))),
-        "recvWindow": 10000,
-        "timestamp": int(time.time() * 1000),
-    }
+def _get(path: str, params: dict, env_name: str, timeout_sec: float, *, signed: bool = True) -> Any:
+    testnet = env_name == "testnet"
+    base = TESTNET_BASE_URL if testnet else LIVE_BASE_URL
+    headers = {"User-Agent": "apg-reconcile/1.0"}
+    if signed:
+        prefix = "BINANCE_TESTNET_" if testnet else "BINANCE_"
+        key, secret = os.getenv(prefix + "API_KEY"), os.getenv(prefix + "API_SECRET")
+        if not key or not secret:
+            raise RuntimeError("Missing Binance account credentials")
+        headers["X-MBX-APIKEY"] = key
+        params = dict(params, recvWindow=10000, timestamp=int(time.time() * 1000))
     query = urllib.parse.urlencode(params)
-    sig = hmac.new(api_secret.encode("utf-8"), query.encode("utf-8"), hashlib.sha256).hexdigest()
-    url = f"{base_url}/fapi/v1/userTrades?{query}&signature={sig}"
-
-    req = urllib.request.Request(
-        url,
-        headers={
-            "X-MBX-APIKEY": api_key,
-            "User-Agent": "apg-reconcile/1.0",
-        },
-        method="GET",
-    )
+    if signed:
+        query += "&signature=" + hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(f"{base}{path}?{query}", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read())
 
-    if not isinstance(raw, list):
-        return []
 
-    out: list[dict[str, Any]] = []
-    for item in raw:
-        try:
-            ts_ms = int(item["time"])
-            out.append(
-                {
-                    "trade_id": str(item["id"]),
-                    "order_id": str(item["orderId"]),
-                    "side": str(item["side"]).upper(),
-                    "price": Decimal(str(item["price"])),
-                    "qty": Decimal(str(item["qty"])),
-                    "commission": Decimal(str(item.get("commission", "0"))),
-                    "commission_asset": str(item.get("commissionAsset", "")).upper(),
-                    "ts": datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc),
-                    "time_ms": ts_ms,
-                }
-            )
-        except (KeyError, ValueError, TypeError):
-            continue
-    out.sort(key=lambda t: (t["time_ms"], int(t["trade_id"]) if t["trade_id"].isdigit() else 0))
-    return out
+def _history(path: str, params: dict, start: datetime, env: str, timeout: float, limit: int = 1000):
+    """Bound time windows, bisect full pages, never silently truncate at 1000."""
+    end_ms = int(time.time() * 1000)
+    lo = int(start.timestamp() * 1000)
+    if lo > end_ms:
+        raise ValueError("History cursor is in the future")
+    if lo < end_ms - 89 * 86400000:
+        raise ValueError("Unverified history exceeds Binance retention")
+    while lo <= end_ms:
+        hi = min(end_ms, lo + 7 * 86400000 - 1)
+        while True:
+            rows = _get(path, dict(params, startTime=lo, endTime=hi, limit=limit), env, timeout)
+            if not isinstance(rows, list):
+                raise ValueError("Invalid Binance history response")
+            if len(rows) < limit:
+                yield from rows
+                break
+            if hi == lo:
+                # Time pagination cannot split a millisecond. Continue by trade ID.
+                if path != "/fapi/v1/userTrades":
+                    raise ValueError("Saturated income timestamp")
+                yield from rows
+                cursor = int(rows[-1]["id"]) + 1
+                while True:
+                    page = _get(path, dict(params, fromId=cursor, limit=limit), env, timeout)
+                    if not isinstance(page, list):
+                        raise ValueError("Invalid trade page")
+                    for row in page:
+                        if int(row["time"]) == lo:
+                            yield row
+                    if len(page) < limit or int(page[-1]["time"]) > lo:
+                        break
+                    if int(page[-1]["id"]) < cursor:
+                        raise ValueError("Non-advancing trade cursor")
+                    cursor = int(page[-1]["id"]) + 1
+                break
+            hi = (lo + hi) // 2
+        lo = hi + 1
+
+
+def fetch_user_trades(
+    *, symbol: str, env_name: str, start_time: datetime | None = None,
+    limit: int = 1000, timeout_sec: float = 10.0,
+) -> list[dict[str, Any]]:
+    start = start_time or datetime.now(timezone.utc) - timedelta(hours=24)
+    out = []
+    for item in _history("/fapi/v1/userTrades", {"symbol": symbol}, start, env_name, timeout_sec,
+                         max(1, min(1000, int(limit)))):
+        ts_ms = int(item["time"])
+        out.append({
+            "trade_id": str(item["id"]), "order_id": str(item["orderId"]),
+            "side": str(item["side"]).upper(), "price": Decimal(str(item["price"])),
+            "qty": Decimal(str(item["qty"])), "commission": Decimal(str(item.get("commission", "0"))),
+            "commission_asset": str(item.get("commissionAsset", "")).upper(),
+            "ts": datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc), "time_ms": ts_ms,
+        })
+    return sorted(out, key=lambda t: (t["time_ms"], int(t["trade_id"])))
+
+
+def fetch_funding(symbol: str, env: str, start: datetime) -> list[dict]:
+    return list(_history("/fapi/v1/income", {"symbol": symbol, "incomeType": "FUNDING_FEE"}, start, env, 5))
+
+
+def fee_conversion_price(asset: str, quote: str, ts: datetime, env: str) -> Decimal:
+    """Estimate the quote equivalent from the last completed exchange minute before the fee."""
+    minute = int(ts.timestamp()) // 60 * 60000 - 60000
+    rows = _get("/fapi/v1/klines", {"symbol": asset + quote, "interval": "1m",
+                 "startTime": minute, "endTime": minute + 59999, "limit": 1}, env, 5, signed=False)
+    if not rows or int(rows[0][0]) != minute:
+        raise ValueError("No fee conversion bar")
+    price = Decimal(str(rows[0][4]))
+    if not price.is_finite() or price <= 0:
+        raise ValueError("Invalid fee conversion price")
+    return price
+
 
 def fetch_account_margin(
     *,
@@ -150,8 +164,38 @@ def fetch_account_margin(
             avail = Decimal(str(avail_raw))
             if not (total.is_finite() and avail.is_finite()):
                 continue
-            return {"available_balance": avail, "total_margin_balance": total}
+            margin = {"available_balance": avail, "total_margin_balance": total}
+            if "totalMaintMargin" in raw:
+                maintenance = Decimal(str(raw["totalMaintMargin"]))
+                if not maintenance.is_finite() or maintenance < 0:
+                    continue
+                margin["maintenance"] = maintenance
+            return margin
         except (ValueError, TypeError, InvalidOperation):
             continue
     return None
 
+
+def query_order(symbol: str, coid: str, env: str) -> dict:
+    return _get("/fapi/v1/order", {"symbol": symbol, "origClientOrderId": coid}, env, 5)
+
+
+def fetch_position_risk(symbol: str, env: str, timeout: float) -> dict[str, Decimal]:
+    rows = _get("/fapi/v3/positionRisk", {"symbol": symbol}, env, timeout)
+    if not isinstance(rows, list):
+        raise ValueError("Invalid position response")
+    if not rows:
+        return {"venue_qty": Decimal("0")}
+    if len(rows) != 1 or rows[0]["symbol"] != symbol or rows[0]["positionSide"] != "BOTH":
+        raise ValueError("Expected one-way account")
+    row = rows[0]
+    values = {
+        "venue_qty": Decimal(row["positionAmt"]),
+        "venue_liq": Decimal(row["liquidationPrice"]),
+        "venue_mark": Decimal(row["markPrice"]),
+        "venue_upnl": Decimal(row["unRealizedProfit"]),
+        "venue_maintenance": Decimal(row["maintMargin"]),
+    }
+    if not all(v.is_finite() for v in values.values()) or values["venue_qty"] < 0:
+        raise ValueError("Invalid long position")
+    return values

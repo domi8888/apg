@@ -27,6 +27,7 @@ from apg.core.types import (
     RiskState,
     Side,
     TPState,
+    quantize_down,
     quantize_up,
     to_decimal,
 )
@@ -632,7 +633,7 @@ class StrategyCore:
             if self.config.grid.anchor_policy == "ema_band_lower":
                 self._update_anchor(ref_price, Decimal("0"), ts_close)
             elif self.anchor_price is None:
-                self.anchor_price = ref_price
+                self.anchor_price = self._cap_anchor(ref_price)
 
         # regime exit -> activate delayed lots
         if self.current_regime is not Regime.UP_TREND:
@@ -642,9 +643,9 @@ class StrategyCore:
 
     def _cap_anchor(self, price: Decimal) -> Decimal:
         cap = self.config.grid.anchor_max_price
-        if cap is None:
+        if cap is None or self.config.grid.anchor_policy == "fixed":
             return price
-        cap_dec = to_decimal(cap).quantize(self.config.instrument.tick_size)
+        cap_dec = quantize_down(to_decimal(cap), self.config.instrument.tick_size)
         return cap_dec if price > cap_dec else price
 
     def _update_entry_rate_limit(self, ts: datetime | None) -> bool:
@@ -677,6 +678,8 @@ class StrategyCore:
         return limited
 
     def _update_anchor(self, ref_price: Decimal, delta: Decimal, ts_close: datetime) -> None:
+        if self.anchor_price is not None:
+            self.anchor_price = self._cap_anchor(self.anchor_price)
         if self.config.grid.anchor_policy == "fixed" and self.config.grid.fixed_anchor_price is not None:
             fixed = to_decimal(self.config.grid.fixed_anchor_price).quantize(Decimal("0.1"))
             if self.anchor_price != fixed:
@@ -1340,8 +1343,8 @@ class StrategyCore:
                     {"lot_id": lot.lot_id, "sell_price": str(lot.sell_price), "reason": "immediate_tp"},
                 )
             if self.config.grid.anchor_policy == "fill_anchor":
-                self.anchor_price = fill.price
-                self._event(fill.ts, "anchor_fill", {"anchor": str(fill.price), "lot_id": lot.lot_id})
+                self.anchor_price = self._cap_anchor(fill.price)
+                self._event(fill.ts, "anchor_fill", {"anchor": str(self.anchor_price), "lot_id": lot.lot_id})
             self._tp_state_version += 1
             return lot
 
@@ -1382,6 +1385,8 @@ class StrategyCore:
                     "derisk_lot_trimmed",
                     {"lot_id": lot.lot_id, "exit_price": str(fill.price), "realized_pnl": str(delta_realized)},
                 )
+            if lot.remaining_qty > 0 and lot.lot_id in self._lot_funding:
+                self._lot_funding[lot.lot_id] *= lot.remaining_qty / (lot.remaining_qty + fill.qty)
             if lot.remaining_qty <= 0:
                 self._lot_funding.pop(lot.lot_id, None)
                 self._closed_lot_history.append((lot.realized_pnl, lot.entry_notional))
@@ -1400,6 +1405,24 @@ class StrategyCore:
             return lot
 
         raise ValueError("unsupported fill")
+
+    def restore_fill_window(self, rows: list[tuple[datetime, str]], now: datetime) -> None:
+        self._recent_fill_ts = deque(ts for ts, _ in rows)
+        self._recent_entry_ts = deque(ts for ts, side in rows if side == "BUY")
+        self._inv_flow_events = deque((ts, 1 if side == "BUY" else -1) for ts, side in rows)
+        self._update_entry_rate_limit(now)
+
+    def allocate_funding(self, cost: Decimal, balances: dict[str, Decimal]) -> None:
+        """Use quantities at settlement, even if income is received after a partial exit."""
+        total = sum(balances.values(), Decimal("0"))
+        if total <= 0:
+            return
+        for lid, qty in balances.items():
+            lot = self.ledger.lots.get(lid)
+            if lot is not None and lot.remaining_qty > 0:
+                share = cost * min(qty, lot.remaining_qty) / total
+                self._lot_funding[lid] = self._lot_funding.get(lid, Decimal("0")) + share
+        self._tp_state_version += 1
 
     def on_funding(self, ts: datetime, rate: float, mark_price: Decimal) -> Decimal:
         """Accrue 8h funding settlement across open lots (rate > 0 means long pays)."""
@@ -1553,6 +1576,7 @@ class StrategyCore:
         pcfg = self.config.profit
         recomputed = False
 
+        self.anchor_price = self._cap_anchor(self.anchor_price)
         # ---------------- Entry side (exact interval cache) ----------------
         if self.risk_state in (RiskState.NORMAL, RiskState.WARNING) and self.last_ref_price is not None:
             buy_factor = self.last_risk_eval.buy_factor if self.last_risk_eval else 1.0
@@ -1582,7 +1606,7 @@ class StrategyCore:
                 else self.delta
             )
             if gcfg.budget_uses_realized_equity:
-                realized_eq = self.config.initial_equity + self.ledger.realized_pnl
+                realized_eq = self.config.initial_equity + self.ledger.realized_pnl - self.ledger.cash_costs
                 sizing_eq = max(self._equity, realized_eq)
             else:
                 sizing_eq = self._equity

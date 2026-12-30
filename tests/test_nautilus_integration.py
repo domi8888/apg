@@ -200,6 +200,9 @@ def test_trading_node_testnet_assembly(tmp_path: Path, monkeypatch):
     try:
         assert node is not None
         assert len(node.trader.strategies()) == 1
+        client = next(iter(node._config.exec_clients.values()))
+        assert client.futures_leverages is None
+        assert client.futures_margin_types is None
     finally:
         node.dispose()
 
@@ -263,8 +266,8 @@ def test_cross_thread_heartbeat_marshals_to_main_loop(tmp_path: Path):
         strat.store.close()
 
 
-def test_restart_adopts_tagless_exit_order_and_reconciles_offline_fill(tmp_path: Path):
-    """Verify restart neither duplicates a tagless reconciled SELL nor misses an offline SELL fill."""
+def test_restart_requires_ownership_before_managing_tagless_exit(tmp_path: Path):
+    """Matching price/qty is insufficient. Only locally recorded orders may be managed."""
     from types import SimpleNamespace
 
     from nautilus_trader.model.enums import OrderSide
@@ -303,7 +306,7 @@ def test_restart_adopts_tagless_exit_order_and_reconciles_offline_fill(tmp_path:
         strat.store.commit()
         tp_px = lot.sell_price or lot.target_price
 
-        # Case 1: Tagless open SELL order on exchange matches (price, qty) -> adopt, no cancel/submit
+        # An unrecognized matching SELL must never be adopted.
         fake_open_sell = SimpleNamespace(
             client_order_id=SimpleNamespace(value="O-RECON-SELL-1"),
             side=OrderSide.SELL,
@@ -345,7 +348,10 @@ def test_restart_adopts_tagless_exit_order_and_reconciles_offline_fill(tmp_path:
             strat._sync_orders([intent], t0)
             assert canceled == []
             assert submitted == []
-            assert strat._order_meta["O-RECON-SELL-1"]["lot_id"] == lot.lot_id
+            assert "O-RECON-SELL-1" not in strat._order_meta
+            strat._order_meta["O-RECON-SELL-1"] = {"kind": OrderKind.EXIT, "lot_id": lot.lot_id}
+            strat._sync_orders([intent], t0)
+            assert canceled == submitted == []
 
             # Case 2: Exchange position is now 0 and SELL order is in orders_closed (filled offline)
             fake_closed_sell = SimpleNamespace(
@@ -479,6 +485,7 @@ def test_review_fixes_two_phase_replace_partial_fill_backoff_and_history_gate(tm
             def order(self, coid):
                 return self._order_map.get(coid.value)
 
+        strat._order_meta["O-BUY-OLD"] = {"kind": OrderKind.ENTRY, "level": 6}
         type(strat).cache = property(lambda _self: _CacheWithOrders([old_buy]))
         new_intent = OrderIntent(
             kind=OrderKind.ENTRY,
@@ -508,6 +515,7 @@ def test_review_fixes_two_phase_replace_partial_fill_backoff_and_history_gate(tm
         # ---- #1 Partial-fill SELL protection: leaves_qty == intent.qty -> DO NOT cancel/replace
         canceled.clear()
         submitted.clear()
+        strat._order_meta["O-SELL-PARTIAL"] = {"kind": OrderKind.EXIT, "lot_id": "L000001"}
         partial_sell = SimpleNamespace(
             client_order_id=SimpleNamespace(value="O-SELL-PARTIAL"),
             side=OrderSide.SELL,
@@ -588,22 +596,33 @@ def test_review_fixes_two_phase_replace_partial_fill_backoff_and_history_gate(tm
         strat._order_meta["O-LATE-BUY"] = {"kind": OrderKind.ENTRY, "level": 7, "entry_spacing": Decimal("100")}
         late_order = SimpleNamespace(filled_qty=Decimal("0.005"), is_closed=True, tags=None)
         type(strat).cache = property(lambda _self: _CacheWithOrders([], order_map={"O-LATE-BUY": late_order}))
-        late_fill = SimpleNamespace(
-            client_order_id=SimpleNamespace(value="O-LATE-BUY"),
-            venue_order_id=SimpleNamespace(value="888"),
-            trade_id=SimpleNamespace(value="T-100"),
-            order_side=OrderSide.BUY,
-            last_px=Decimal("44700.0"),
-            last_qty=Decimal("0.005"),
-            commission=Money(Decimal("0.0001"), BNB),  # Non-quote currency -> logged, not mixed into USDC
-            ts_event=int((t0 + timedelta(seconds=10)).timestamp() * 1_000_000_000),
+        from nautilus_trader.common.component import MessageBus, TestClock
+        from nautilus_trader.core.uuid import UUID4
+        from nautilus_trader.model.events import OrderFilled
+        from nautilus_trader.model.enums import LiquiditySide, OrderType
+        from nautilus_trader.model.identifiers import (
+            AccountId, ClientOrderId, StrategyId, TradeId, TraderId, VenueOrderId,
         )
-        strat.on_order_filled(late_fill)
+
+        trader = TraderId("TEST-001")
+        bus = MessageBus(trader, TestClock())
+        bus.subscribe(topic="events.order.*", handler=strat._route_order_event)
+        late_fill = OrderFilled(
+            trader_id=trader, strategy_id=StrategyId("EXTERNAL"), instrument_id=strat.instrument_id,
+            client_order_id=ClientOrderId("O-LATE-BUY"), venue_order_id=VenueOrderId("888"),
+            account_id=AccountId("BINANCE-001"), trade_id=TradeId("T-100"), position_id=None,
+            order_side=OrderSide.BUY, order_type=OrderType.LIMIT,
+            last_px=Price.from_str("44700.0"), last_qty=Quantity.from_str("0.005"),
+            currency=USDC, commission=Money(Decimal("0.0001"), BNB), liquidity_side=LiquiditySide.MAKER,
+            event_id=UUID4(), ts_event=int((t0 + timedelta(seconds=10)).timestamp() * 1_000_000_000),
+            ts_init=0,
+        )
+        bus.publish("events.order.EXTERNAL", late_fill)
         assert len(strat.core.ledger.open_lots()) == 1
         assert submitted == []  # Never submits orders while stopping
         assert strat.store.fill_count() == 1
         # Duplicate trade_id replay is ignored idempotently
-        strat.on_order_filled(late_fill)
+        bus.publish("events.order.EXTERNAL", late_fill)
         assert strat.store.fill_count() == 1
         acts = StateReader(data_dir).read_actions(limit=50)
         assert any(a["type"] == "non_quote_commission" for a in acts)
@@ -637,6 +656,7 @@ def test_review_fixes_two_phase_replace_partial_fill_backoff_and_history_gate(tm
         )
         strat.store.commit()
         # Exchange now shows 0 position and O-SELL-PART closed with total filled_qty=0.005
+        strat._order_meta["O-SELL-PART"] = {"kind": OrderKind.EXIT, "lot_id": lot_id}
         closed_part = SimpleNamespace(
             client_order_id=SimpleNamespace(value="O-SELL-PART"),
             venue_order_id=SimpleNamespace(value="889"),
@@ -648,6 +668,14 @@ def test_review_fixes_two_phase_replace_partial_fill_backoff_and_history_gate(tm
             tags=["APG", "EXIT", f"LOTS:{lot_id}"],
         )
         type(strat).cache = property(lambda _self: _CacheWithOrders([], closed=[closed_part], positions=[]))
+        # The cumulative fill cannot be posted as a fresh execution after a partial exit.
+        # Validate the entire allocation before applying the actual outstanding delta.
+        _, _, missing = strat._plan_exit(
+            strat._order_meta["O-SELL-PART"], closed_part.price, closed_part.filled_qty,
+            t0 + timedelta(seconds=20),
+        )
+        assert missing == Decimal("0.002")
+        assert strat.core.ledger.open_lots_qty == Decimal("0.003")
         strat._reconcile_offline_fills()
         assert len(strat.core.ledger.open_lots()) == 0
         assert strat.store.sum_filled_qty_for_client_order("O-SELL-PART") == Decimal("0.005")
@@ -741,6 +769,8 @@ def test_rest_offline_reconcile_and_reduce_only_zero_pos_guard(tmp_path: Path):
         strat._sync_orders([exit_intent], t0 + timedelta(minutes=10))
         assert submitted == []
 
+        strat._order_meta["O-BUY-11"] = {"kind": OrderKind.ENTRY, "venue_id": "9000000001"}
+        strat._order_meta["O-SELL-11"] = {"kind": OrderKind.EXIT, "venue_id": "9000000002", "lot_id": lot.lot_id}
         # Part B: REST userTrades returns both old BUY (9000000001) and offline TP SELL (9000000002)
         strat._fetch_offline_rest_trades = lambda _start: [
             {
@@ -766,11 +796,30 @@ def test_rest_offline_reconcile_and_reduce_only_zero_pos_guard(tmp_path: Path):
                 "time_ms": int((t0 + timedelta(minutes=15)).timestamp() * 1000),
             },
         ]
-        strat._reconcile_offline_fills()
+        strat._reconcile_offline_fills_via_rest(Decimal("0"))
         assert len(strat.core.ledger.open_lots()) == 0
         assert strat.core.ledger.realized_pnl > Decimal("0.7")
         assert strat.store.has_fill_trade_id("80002")
         assert strat.store.fill_count() == 2  # Old BUY not duplicated + offline SELL recorded
+        # Re-reading the same response at flat inventory must be idempotent.
+        strat._reconcile_offline_fills_via_rest(Decimal("0"))
+        assert strat.store.fill_count() == 2
+        assert strat.core.ledger.open_lots_qty == 0
+
+        # The same two executions can both occur while offline, with zero net change.
+        flat = APGNautilusStrategy(APGNautilusConfig(
+            config_path=str(cfg_path), data_dir=str(tmp_path / "flat"),
+        ))
+        try:
+            flat._order_meta = strat._order_meta.copy()
+            flat._fetch_offline_rest_trades = strat._fetch_offline_rest_trades
+            for _ in range(2):
+                flat._reconcile_offline_fills_via_rest(Decimal("0"))
+                assert flat.core.ledger.open_lots_qty == 0
+                assert flat.store.fill_count() == 2
+                assert flat.core.ledger.realized_pnl == strat.core.ledger.realized_pnl
+        finally:
+            flat.on_dispose()
         acts = StateReader(data_dir).read_actions(limit=20)
         assert any(
             a["type"] == "offline_fill_reconciled" and a["data"].get("source") == "binance_rest_userTrades"

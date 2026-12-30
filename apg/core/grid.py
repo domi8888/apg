@@ -445,8 +445,12 @@ def calculate_grid(
                 continue
             if not has_dedup and level in occupied:
                 continue
-            if use_weighted and (lvl_qty < min_qty or lvl_qty * bid < min_notional):
-                continue
+            if lvl_qty < min_qty or lvl_qty * bid < min_notional:
+                if use_weighted or config.fixed_qty is not None or not config.min_order_notional_floor:
+                    continue
+                lvl_qty = quantize_up(max(min_qty, min_notional / bid), step)
+                if lvl_qty * bid > max_single_notional:
+                    continue
             if has_dedup and lot_prices_f:
                 dedup_gap_f = cur_step_f * dedup_frac_f
                 dup = False
@@ -593,8 +597,12 @@ def calculate_grid(
                 continue
             if not has_dedup and level in occupied:
                 continue
-            if use_weighted and (lvl_qty < min_qty or lvl_qty * bid < min_notional):
-                continue
+            if lvl_qty < min_qty or lvl_qty * bid < min_notional:
+                if use_weighted or config.fixed_qty is not None or not config.min_order_notional_floor:
+                    continue
+                lvl_qty = quantize_up(max(min_qty, min_notional / bid), step)
+                if lvl_qty * bid > max_single_notional:
+                    continue
             if dedup_gap > 0 and lot_prices:
                 dup = False
                 for ep in lot_prices:

@@ -1073,6 +1073,7 @@ def test_entry_order_respects_qty_change_tolerance_steps(tmp_path: Path):
         type(strat).cache = property(lambda _self: _Cache())
         strat.cancel_order = lambda o: canceled.append(o.client_order_id.value)
 
+        strat._order_meta["O-E15"] = {"kind": OrderKind.ENTRY, "level": 15}
         # Delta qty = 0.001 (== 1 step <= tolerance) -> must NOT cancel
         strat._sync_orders(
             [OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("43000.0"), qty=Decimal("0.012"), level=15)],
@@ -1152,6 +1153,7 @@ def test_offline_reconcile_skips_pre_entry_external_orders_and_prefers_apg_order
             def positions_open(self, **_kw):
                 return []
 
+        strat._order_meta["O-APG-EXIT-1"] = {"kind": OrderKind.EXIT, "lot_id": lot.lot_id}
         type(strat).cache = property(lambda _self: _CacheWithOldAndNew())
         strat._reconcile_offline_fills()
 

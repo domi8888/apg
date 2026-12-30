@@ -1,4 +1,4 @@
-"""SQLite persistence: 10 tables from doc section 12."""
+"""SQLite persistence for strategy and execution state."""
 
 from __future__ import annotations
 
@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS fills (
     lot_id TEXT,
     entry_spacing TEXT,
     trade_id TEXT
+);
+CREATE TABLE IF NOT EXISTS cash_adjustments (
+    ref TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    cost TEXT NOT NULL,
+    quote_cost TEXT
 );
 CREATE TABLE IF NOT EXISTS lots (
     lot_id TEXT PRIMARY KEY,
@@ -142,6 +149,7 @@ TABLES = [
     "orders",
     "fills",
     "lots",
+    "cash_adjustments",
     "core_position",
     "account_snapshots",
     "strategy_events",
@@ -193,6 +201,9 @@ class SQLiteStore:
             ON fills(client_order_id, trade_id, lot_id)
             WHERE trade_id IS NOT NULL"""
         )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_trade ON fills(trade_id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_order ON fills(order_id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_ts ON fills(ts)")
         lot_cols = {
             r["name"] for r in self.conn.execute("PRAGMA table_info(lots)").fetchall()
         }
@@ -219,6 +230,18 @@ class SQLiteStore:
         return sorted(r["name"] for r in rows)
 
     # ------------------------------------------------------------------ config & runtime KV
+    def check_owner(self, env: str, symbol: str, strategy_id: str) -> str:
+        """Validate the directory before connecting, including orders from older databases."""
+        identity = f"{env}|{symbol}|{strategy_id}"
+        saved = self.load_config("__kv__:owner")
+        mismatch = self.conn.execute(
+            "SELECT 1 FROM orders WHERE symbol IS NOT ? OR strategy_id IS NOT ? LIMIT 1",
+            (symbol, strategy_id),
+        ).fetchone()
+        if mismatch or (saved is not None and saved != {"value": identity}):
+            raise RuntimeError("APG data directory belongs to a different strategy, environment or symbol")
+        return identity
+
     def save_config(self, strategy_id: str, config: dict, updated_at: datetime | None = None) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO strategy_config(strategy_id, updated_at, config_json) VALUES (?,?,?)",
@@ -397,6 +420,46 @@ class SQLiteStore:
             (order_id,),
         ).fetchall()
         return sum((Decimal(str(r["qty"])) for r in rows), Decimal("0"))
+
+    def legacy_filled_qty(self, order_id: str, start: datetime | None = None) -> Decimal:
+        rows = self.conn.execute(
+            """SELECT qty FROM fills WHERE order_id=? AND ts>=? AND
+               (trade_id IS NULL OR trade_id LIKE 'offline:%')""", (order_id, _iso(start) or ""),
+        )
+        return sum((Decimal(r["qty"]) for r in rows), Decimal("0"))
+
+    def fill_window(self, start: datetime) -> list[tuple[datetime, str]]:
+        rows = self.conn.execute(
+            "SELECT ts,side FROM fills WHERE ts>=? ORDER BY ts,id", (_iso(start),)
+        )
+        return [(datetime.fromisoformat(r["ts"]), r["side"]) for r in rows]
+
+    def lot_balances_at(self, ts: datetime) -> dict[str, Decimal]:
+        balances: dict[str, Decimal] = {}
+        for row in self.conn.execute("SELECT lot_id, side, qty FROM fills WHERE ts<=?", (_iso(ts),)):
+            lid = row["lot_id"]
+            qty = Decimal(row["qty"])
+            balances[lid] = balances.get(lid, Decimal("0")) + (qty if row["side"] == "BUY" else -qty)
+        return {lid: qty for lid, qty in balances.items() if qty > 0}
+
+    def add_cost(self, ref: str, ts: datetime, asset: str, cost: Decimal, quote_cost: Decimal | None) -> bool:
+        return self.conn.execute(
+            "INSERT OR IGNORE INTO cash_adjustments VALUES(?,?,?,?,?)",
+            (ref, _iso(ts), asset, str(cost), _dec_str(quote_cost)),
+        ).rowcount == 1
+
+    def pending_costs(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM cash_adjustments WHERE quote_cost IS NULL")]
+
+    def price_cost(self, ref: str, quote_cost: Decimal) -> bool:
+        return self.conn.execute(
+            "UPDATE cash_adjustments SET quote_cost=? WHERE ref=? AND quote_cost IS NULL",
+            (str(quote_cost), ref),
+        ).rowcount == 1
+
+    def total_costs(self) -> Decimal:
+        rows = self.conn.execute("SELECT quote_cost FROM cash_adjustments WHERE quote_cost IS NOT NULL")
+        return sum((Decimal(r[0]) for r in rows), Decimal("0"))
 
     def latest_fill_ts(self) -> datetime | None:
         row = self.conn.execute("SELECT MAX(ts) AS max_ts FROM fills").fetchone()

@@ -113,3 +113,20 @@ def test_snapshot_and_restore_roundtrip():
     # next lot id continues after restore
     lot = restored.add_entry_fill(_entry(order_id="o3", qty="1"), Decimal("0.01"))
     assert lot.lot_id == "L000003"
+
+
+def test_closed_lot_remains_closed_on_late_entry_before_and_after_restart():
+    for restart in (False, True):
+        ledger = LotLedger(Decimal("0.1"))
+        entry = _entry()
+        first = ledger.add_entry_fill(entry, Decimal("0.01"))
+        ledger.apply_exit_fill(first.lot_id, first.remaining_qty, first.target_price, Decimal("0"), T0)
+        realized = ledger.realized_pnl
+        if restart:
+            ledger.restore_lots(ledger.snapshot_rows())
+        second = ledger.add_entry_fill(entry, Decimal("0.01"))
+        assert second.lot_id != first.lot_id
+        assert ledger.lots[first.lot_id].status == LotStatus.CLOSED
+        assert ledger.open_lots() == [second]
+        assert ledger.open_lots_qty == entry.qty
+        assert ledger.realized_pnl == realized
