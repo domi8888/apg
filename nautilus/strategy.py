@@ -51,6 +51,7 @@ from apg.core.types import Bar as APGBar
 from apg.core.types import Fill, OrderKind, Side, quantize_down, quantize_up, to_decimal
 from apg.store.sqlite import SQLiteStore
 from nautilus.binance_rest import (
+    cancel_order_rest,
     fee_conversion_price,
     fetch_account_margin,
     fetch_funding,
@@ -219,7 +220,9 @@ class APGNautilusStrategy(Strategy):
             return
 
         # Persist active config and restore prior open lots + anchor if restarting
-        identity = self.store.check_owner(self._env_name, str(self.instrument_id), self.apg_config.strategy_id)
+        identity = self.store.check_owner(
+            self._env_name, str(self.instrument_id), self.apg_config.strategy_id, dry_run=self._dry_run
+        )
         self.store.set_kv("owner", identity)
         self.store.save_config(self.apg_config.strategy_id, self.apg_config.model_dump(mode="json"))
         self.core.ledger.cash_costs = self.store.total_costs()
@@ -572,23 +575,51 @@ class APGNautilusStrategy(Strategy):
                     status = "OPEN"
                 confirmed[cid] = status
                 continue
-            # A request may have reached the venue before its acknowledgement reached SQLite.
+            # A request may have reached the venue before its acknowledgement reached SQLite,
+            # or a resting order may be older than Nautilus's startup lookback window.
             report = query_order(self._symbol, cid, self._env_name)
+            if report is None:
+                if row["order_id"] is None and self.store.sum_filled_qty_for_client_order(cid) == 0:
+                    expected[cid] = Decimal("0")
+                    confirmed[cid] = "FAILED"
+                    continue
+                raise ValueError("Acknowledged order missing from venue")
             oid = str(report["orderId"])
             if (report["clientOrderId"] != cid or report["symbol"] != self._symbol
                     or report["side"] != row["side"] or (row["order_id"] and row["order_id"] != oid)):
                 raise ValueError("Unverified order identity")
-            if report["status"] not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+            status = report["status"]
+            if status in ("NEW", "PARTIALLY_FILLED"):
+                if not self._dry_run:
+                    canceled = cancel_order_rest(self._symbol, cid, self._env_name)
+                    if canceled is not None:
+                        report = canceled
+                    else:
+                        report = query_order(self._symbol, cid, self._env_name)
+                        if report is None:
+                            raise ValueError("Order disappeared after cancel attempt")
+                    status = report["status"]
+                    if status not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                        raise ValueError("Unresolved venue order after cancel attempt")
+                else:
+                    status = "ACCEPTED" if status == "NEW" else "PARTIALLY_FILLED"
+            elif status not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
                 raise ValueError("Unresolved venue order absent from cache")
             self._order_meta[cid]["venue_id"] = oid
             expected[cid] = Decimal(report["executedQty"])
-            confirmed[cid] = report["status"]
+            confirmed[cid] = status
         if self._order_meta:
             cursor = self.store.get_kv("history_from")
             # Migrate old DBs by covering at least the reconciliation lookback and
-            # any older still-active orders. Never guess from a net position delta.
+            # any older still-active orders with unrecorded fills.
+            unreconciled_starts = [
+                datetime.fromisoformat(r["created_at"])
+                for r in active
+                if expected.get(r["client_order_id"], Decimal("0"))
+                > self.store.sum_filled_qty_for_client_order(r["client_order_id"])
+            ]
             start = datetime.fromisoformat(cursor) if cursor else min(
-                [now - timedelta(days=7)] + [datetime.fromisoformat(r["created_at"]) for r in active]
+                [now - timedelta(days=7)] + unreconciled_starts
             )
             self._reconcile_offline_fills_via_rest(ex_qty, start)
         for cid, qty in expected.items():
@@ -666,10 +697,34 @@ class APGNautilusStrategy(Strategy):
                     self.publisher.append_action("history_unverified", {"client_order_id": cid})
                     self._cancel_entries()
                     return
-            # An unacknowledged order cannot be joined to trades by venue ID.
+            # Resolve stale unacknowledged orders via REST so an orphan row cannot
+            # freeze the history cursor indefinitely.
+            working_cids = {o.client_order_id.value for o in self._working_orders()}
             for row in self.store.load_orders(["OPEN", "SUBMITTED", "ACCEPTED", "PARTIALLY_FILLED"]):
                 if not row["order_id"] and datetime.fromisoformat(row["created_at"]) < cutoff:
-                    return
+                    cid = row["client_order_id"]
+                    if cid in working_cids:
+                        return
+                    report = await asyncio.to_thread(query_order, self._symbol, cid, self._env_name)
+                    if self._stopping or self._store_closed or self._recovery_error:
+                        return
+                    if report is None:
+                        if self.store.sum_filled_qty_for_client_order(cid) == 0:
+                            self.store.update_order_status(cid, "FAILED", updated_at=now)
+                            self.store.commit()
+                            continue
+                        return
+                    oid = str(report["orderId"])
+                    if cid in self._order_meta:
+                        self._order_meta[cid]["venue_id"] = oid
+                    status = report["status"]
+                    db_status = "ACCEPTED" if status == "NEW" else status
+                    self.store.update_order_status(
+                        cid, db_status, order_id=oid, filled_quantity=Decimal(report["executedQty"]), updated_at=now
+                    )
+                    self.store.commit()
+                    if Decimal(report["executedQty"]) > self.store.sum_filled_qty_for_client_order(cid):
+                        return
         self.store.set_kv("history_from", cutoff.isoformat())
         self.store.commit()
 
@@ -1417,8 +1472,19 @@ class APGNautilusStrategy(Strategy):
             quote = self.apg_config.instrument.quote_currency
             cursor = self.store.get_kv("funding_from")
             start = datetime.fromisoformat(cursor) if cursor else min(
-                (lot.entry_time for lot in self.core.ledger.lots.values()), default=now
+                (lot.entry_time for lot in self.core.ledger.open_lots()), default=now
             )
+            retention_floor = now - timedelta(days=88, hours=23)
+            if start < retention_floor:
+                self.log.warning(
+                    f"Funding sync start {start.isoformat()} exceeds Binance 89d retention; "
+                    f"clamping to {retention_floor.isoformat()}"
+                )
+                self.publisher.append_action("funding_history_clipped", {
+                    "requested": start.isoformat(),
+                    "clamped_to": retention_floor.isoformat(),
+                })
+                start = retention_floor
             if start < now:
                 rows = await asyncio.to_thread(fetch_funding, self._symbol, self._env_name, start)
                 if self._store_closed or self._stopping or self._recovery_error:

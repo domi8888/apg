@@ -422,9 +422,9 @@ def test_intrabar_low_mdd_and_liquidation_simulation():
         bars.append(
             Bar(ts=trade_start + timedelta(minutes=i), open=px, high=px + 0.1, low=px - 1.5, close=px - 1.2, volume=1000.0)
         )
-    # Bar 96: flash crash wick down to 45 then closes back at 94 (c >= o -> buy_leg -> check_intrabar_low -> sell_leg)
+    # Bar 96: flash crash wick down to 48 then closes back at 94 (c >= o -> buy_leg -> check_intrabar_low -> sell_leg)
     bars.append(
-        Bar(ts=trade_start + timedelta(minutes=6), open=92.8, high=96.0, low=45.0, close=94.0, volume=5000.0)
+        Bar(ts=trade_start + timedelta(minutes=6), open=92.8, high=96.0, low=48.0, close=94.0, volume=5000.0)
     )
     # Bar 97: recovery
     bars.append(
@@ -514,16 +514,13 @@ def test_sync_orders_relative_qty_and_exit_reprice_tolerance():
     assert res.orders_placed == 2
     assert res.orders_canceled == 0
 
-    # Moving beyond tolerance (+30 = 3% > 2%, exit +0.0003 = 0.1875% > 0.1%) MUST replace both
+    # Moving beyond tolerance (+30 = 3% > 2%, exit +0.0003 = 0.1875% > 0.1%) MUST replace both immediately
     entry_3 = OrderIntent(kind=OrderKind.ENTRY, side=Side.BUY, price=Decimal("0.1500"), qty=Decimal("1030"), level=1)
     exit_3 = OrderIntent(kind=OrderKind.EXIT, side=Side.SELL, price=Decimal("0.1603"), qty=Decimal("500"), lot_id="L1")
     _sync_orders(book, [entry_3, exit_3], t0 + timedelta(seconds=120), cfg, strat, res, enforce_cooldown=False)
-    assert res.orders_placed == 2
-    assert res.orders_canceled == 2
-    assert not book.orders
-    _sync_orders(book, [entry_3, exit_3], t0 + timedelta(seconds=180), cfg, strat, res, enforce_cooldown=False)
     assert res.orders_placed == 4
     assert res.orders_canceled == 2
+    assert len(book.orders) == 2
 
 
 def test_warmup_snapshot_zero_divergence_parity():

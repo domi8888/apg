@@ -326,6 +326,126 @@ def test_wrong_directory_rejected_before_client_assembly(strategy):
 
     strategy.store.set_kv("owner", f"live|{strategy.instrument_id}|{strategy.apg_config.strategy_id}")
     strategy.store.commit()
-    with pytest.raises(RuntimeError, match="different strategy, environment or symbol"):
+    with pytest.raises(RuntimeError, match="different strategy, environment"):
         build_node(strategy._cfg_path, "testnet", strategy.publisher.data_dir)
     assert not (strategy.publisher.data_dir / "logs").exists()
+    with pytest.raises(RuntimeError, match="different strategy, environment"):
+        build_node(strategy._cfg_path, "live", strategy.publisher.data_dir, dry_run=True)
+
+
+def test_query_order_returns_none_on_binance_minus_2013(monkeypatch):
+    import io
+    import urllib.error
+
+    def fake_get(*args, **kwargs):
+        raise urllib.error.HTTPError(
+            "https://fapi.binance.com/fapi/v1/order", 400, "Bad Request", {},
+            io.BytesIO(b'{"code":-2013,"msg":"Order does not exist."}'),
+        )
+
+    monkeypatch.setattr(binance_rest, "_get", fake_get)
+    assert binance_rest.query_order("BTCUSDC", "missing-coid", "live") is None
+
+
+def test_recovery_cancels_resting_order_absent_from_cache(strategy, monkeypatch):
+    cid = "resting-old"
+    strategy._order_meta[cid] = {"kind": OrderKind.ENTRY, "level": 1}
+    strategy.store.upsert_order({
+        "client_order_id": cid, "strategy_id": strategy.apg_config.strategy_id,
+        "symbol": str(strategy.instrument_id), "order_id": "999", "lot_id": None,
+        "grid_level": 1, "side": "BUY", "kind": "ENTRY", "order_type": "LIMIT",
+        "price": D("45000"), "quantity": D("0.002"), "filled_quantity": D("0"),
+        "status": "ACCEPTED", "created_at": NOW - timedelta(days=100), "updated_at": NOW - timedelta(days=100),
+        "entry_spacing": None,
+    })
+    strategy.store.commit()
+    strategy.cache.orders_closed.return_value = []
+    monkeypatch.setattr(adapter, "query_order", lambda *args: {
+        "orderId": 999, "clientOrderId": cid, "symbol": strategy._symbol,
+        "side": "BUY", "status": "NEW", "executedQty": "0",
+    })
+    cancel_mock = Mock(return_value={
+        "orderId": 999, "clientOrderId": cid, "symbol": strategy._symbol,
+        "side": "BUY", "status": "CANCELED", "executedQty": "0",
+    })
+    monkeypatch.setattr(adapter, "cancel_order_rest", cancel_mock)
+    strategy._fetch_offline_rest_trades = Mock(return_value=[])
+    strategy._reconcile_offline_fills()
+    assert not strategy._recovery_error
+    cancel_mock.assert_called_once_with(strategy._symbol, cid, strategy._env_name)
+    assert strategy.store.load_orders(["OPEN", "ACCEPTED", "PARTIALLY_FILLED", "SUBMITTED"]) == []
+
+
+def test_recovery_and_audit_resolve_unacknowledged_orphan_order(strategy, monkeypatch, request):
+    cid = "orphan-submit"
+    strategy._order_meta[cid] = {"kind": OrderKind.ENTRY, "level": 1}
+    strategy.store.upsert_order({
+        "client_order_id": cid, "strategy_id": strategy.apg_config.strategy_id,
+        "symbol": str(strategy.instrument_id), "order_id": None, "lot_id": None,
+        "grid_level": 1, "side": "BUY", "kind": "ENTRY", "order_type": "LIMIT",
+        "price": D("45000"), "quantity": D("0.002"), "filled_quantity": D("0"),
+        "status": "OPEN", "created_at": NOW - timedelta(hours=1), "updated_at": NOW - timedelta(hours=1),
+        "entry_spacing": None,
+    })
+    strategy.store.commit()
+    strategy.cache.orders_closed.return_value = []
+    monkeypatch.setattr(adapter, "query_order", lambda *args: None)
+    strategy._fetch_offline_rest_trades = Mock(return_value=[])
+    strategy._reconcile_offline_fills()
+    assert not strategy._recovery_error
+    assert strategy.store.load_orders(["OPEN", "ACCEPTED", "PARTIALLY_FILLED", "SUBMITTED"]) == []
+
+    # Also verify _audit_history resolves a stale unacknowledged row instead of freezing history_from
+    loop = asyncio.new_event_loop()
+    request.addfinalizer(loop.close)
+    cid2 = "orphan-audit"
+    strategy._order_meta[cid2] = {"kind": OrderKind.ENTRY, "level": 2}
+    strategy.store.upsert_order({
+        "client_order_id": cid2, "strategy_id": strategy.apg_config.strategy_id,
+        "symbol": str(strategy.instrument_id), "order_id": None, "lot_id": None,
+        "grid_level": 2, "side": "BUY", "kind": "ENTRY", "order_type": "LIMIT",
+        "price": D("44000"), "quantity": D("0.002"), "filled_quantity": D("0"),
+        "status": "OPEN", "created_at": NOW - timedelta(hours=2), "updated_at": NOW - timedelta(hours=2),
+        "entry_spacing": None,
+    })
+    strategy.store.set_kv("history_from", (NOW - timedelta(days=2)).isoformat())
+    strategy.store.commit()
+    loop.run_until_complete(strategy._audit_history(NOW))
+    assert strategy.store.get_kv("history_from") == (NOW - timedelta(minutes=2)).isoformat()
+    assert strategy.store.load_orders(["OPEN", "ACCEPTED", "PARTIALLY_FILLED", "SUBMITTED"]) == []
+
+
+def test_funding_sync_ignores_old_closed_lots_and_clamps_beyond_retention(strategy, monkeypatch, request):
+    from apg.core.types import Fill
+
+    loop = asyncio.new_event_loop()
+    request.addfinalizer(loop.close)
+    old_ts = NOW - timedelta(days=120)
+    lot = strategy.core.on_fill(Fill(
+        ts=old_ts, client_order_id="old-buy", order_id="old-buy", side=Side.BUY,
+        price=D("45000"), qty=D("0.002"), fee=D("0"), kind=OrderKind.ENTRY, level=1,
+    ))
+    strategy.core.on_fill(Fill(
+        ts=old_ts + timedelta(hours=1), client_order_id="old-sell", order_id="old-sell", side=Side.SELL,
+        price=D("45500"), qty=D("0.002"), fee=D("0"), kind=OrderKind.EXIT, lot_id=lot.lot_id,
+    ))
+    captured_starts = []
+
+    def fake_funding(symbol, env, start):
+        captured_starts.append(start)
+        return []
+
+    monkeypatch.setattr(adapter, "fetch_funding", fake_funding)
+    loop.run_until_complete(strategy._sync_costs())
+    assert strategy._cost_ready
+    assert captured_starts == []  # No open lots -> start == now -> no fetch needed
+
+    # Now add an open lot older than 89d: must clamp to retention floor instead of failing forever
+    strategy.core.on_fill(Fill(
+        ts=old_ts, client_order_id="open-old-buy", order_id="open-old-buy", side=Side.BUY,
+        price=D("45000"), qty=D("0.002"), fee=D("0"), kind=OrderKind.ENTRY, level=2,
+    ))
+    loop.run_until_complete(strategy._sync_costs())
+    assert strategy._cost_ready
+    assert len(captured_starts) == 1
+    assert captured_starts[0] == NOW - timedelta(days=88, hours=23)

@@ -53,11 +53,11 @@ def build_node(
     reader = StateReader(data_dir)
     if reader.db_path.exists():
         with SQLiteStore(reader.db_path, readonly=True) as store:
-            store.check_owner(env_mode, str(instrument_id), apg_cfg.strategy_id)
+            store.check_owner(env_mode, str(instrument_id), apg_cfg.strategy_id, dry_run=dry_run)
             if store.get_kv("owner") is None:
                 previous = reader.read_snapshot() or {}
-                if previous.get("env", env_mode) != env_mode:
-                    raise RuntimeError("APG data directory was last used in a different environment")
+                if previous.get("env", env_mode) != env_mode or (dry_run and previous):
+                    raise RuntimeError("APG data directory was last used in a different environment or mode")
     raw_sym = apg_cfg.instrument.symbol.split(".")[0].replace("-PERP", "")
     binance_sym = BinanceSymbol(raw_sym)
 

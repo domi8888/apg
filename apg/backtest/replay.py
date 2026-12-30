@@ -918,8 +918,6 @@ def _sync_orders(
             book.cancel(keep.client_order_id)
             result.orders_canceled += 1
             book.last_entry_mod_ts[lv_key] = now
-            deferred = True
-            continue  # Only replace after cancellation acknowledgement at the next sync.
         additions.append(intent)
 
     if additions and strategy.risk_engine.last_inputs is not None:
@@ -940,17 +938,12 @@ def _sync_orders(
         key = tuple(order.lot_ids) if order.lot_ids else (order.lot_id or "",)
         existing_exits[key] = order
     desired_keys = {tuple(i.lot_ids) if i.lot_ids else (i.lot_id or "",) for i in desired_exits}
-    canceled_lots = set()
     for key, order in existing_exits.items():
         if key not in desired_keys:
             book.cancel(order.client_order_id)
             result.orders_canceled += 1
-            canceled_lots.update(key)
     for intent in desired_exits:
         key = tuple(intent.lot_ids) if intent.lot_ids else (intent.lot_id or "",)
-        if canceled_lots.intersection(key):
-            deferred = True  # Wait for the old aggregate before regrouping its lots.
-            continue
         order = existing_exits.get(key)
         if order is not None and order.client_order_id in book.orders:
             exit_px_ok = order.price == intent.price or (
@@ -967,8 +960,6 @@ def _sync_orders(
             book.cancel(order.client_order_id)
             result.orders_canceled += 1
             book.last_exit_mod_ts[key] = now
-            deferred = True
-            continue
         book.place(intent, now)
         result.orders_placed += 1
     return deferred

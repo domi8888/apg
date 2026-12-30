@@ -230,16 +230,25 @@ class SQLiteStore:
         return sorted(r["name"] for r in rows)
 
     # ------------------------------------------------------------------ config & runtime KV
-    def check_owner(self, env: str, symbol: str, strategy_id: str) -> str:
+    def check_owner(self, env: str, symbol: str, strategy_id: str, *, dry_run: bool = False) -> str:
         """Validate the directory before connecting, including orders from older databases."""
-        identity = f"{env}|{symbol}|{strategy_id}"
+        mode = f"{env}:dry_run" if dry_run else env
+        identity = f"{mode}|{symbol}|{strategy_id}"
         saved = self.load_config("__kv__:owner")
         mismatch = self.conn.execute(
             "SELECT 1 FROM orders WHERE symbol IS NOT ? OR strategy_id IS NOT ? LIMIT 1",
             (symbol, strategy_id),
         ).fetchone()
-        if mismatch or (saved is not None and saved != {"value": identity}):
-            raise RuntimeError("APG data directory belongs to a different strategy, environment or symbol")
+        legacy_populated = (
+            saved is None
+            and dry_run
+            and (
+                self.conn.execute("SELECT 1 FROM orders LIMIT 1").fetchone() is not None
+                or self.conn.execute("SELECT 1 FROM lots LIMIT 1").fetchone() is not None
+            )
+        )
+        if mismatch or legacy_populated or (saved is not None and saved != {"value": identity}):
+            raise RuntimeError("APG data directory belongs to a different strategy, environment, mode or symbol")
         return identity
 
     def save_config(self, strategy_id: str, config: dict, updated_at: datetime | None = None) -> None:

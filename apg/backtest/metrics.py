@@ -72,7 +72,7 @@ def compute_metrics(
     max_exposure = result.max_exposure_1m
     btc_return = None
     if result.first_close and result.last_close and initial > 0:
-        btc_return = btc_denominated_benchmark(initial, float(result.first_close), float(result.last_close))
+        btc_return = btc_denominated_benchmark(initial, final, float(result.first_close), float(result.last_close))
 
     # The ledger already includes trading fees. Funding and liquidation are
     # account-level adjustments and are reported separately from grid P&L.
@@ -217,10 +217,12 @@ def fifty_fifty_return(first_close: float, last_close: float) -> float:
     return 0.5 * (last_close / first_close - 1.0)
 
 
-def btc_denominated_benchmark(initial_equity: float, first_close: float, last_close: float) -> float:
+def btc_denominated_benchmark(
+    initial_equity: float, final_equity: float, first_close: float, last_close: float
+) -> float:
     """Return of the same strategy measured in BTC terms."""
     if first_close <= 0 or last_close <= 0:
         return 0.0
     btc_initial = initial_equity / first_close
-    btc_final = initial_equity / last_close
+    btc_final = final_equity / last_close
     return (btc_final - btc_initial) / btc_initial if btc_initial > 0 else 0.0

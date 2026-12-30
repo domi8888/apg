@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,15 @@ TESTNET_BASE_URL = "https://demo-fapi.binance.com"
 LIVE_BASE_URL = "https://fapi.binance.com"
 
 
-def _get(path: str, params: dict, env_name: str, timeout_sec: float, *, signed: bool = True) -> Any:
+def _get(
+    path: str,
+    params: dict,
+    env_name: str,
+    timeout_sec: float,
+    *,
+    signed: bool = True,
+    method: str = "GET",
+) -> Any:
     testnet = env_name == "testnet"
     base = TESTNET_BASE_URL if testnet else LIVE_BASE_URL
     headers = {"User-Agent": "apg-reconcile/1.0"}
@@ -32,9 +41,18 @@ def _get(path: str, params: dict, env_name: str, timeout_sec: float, *, signed: 
     query = urllib.parse.urlencode(params)
     if signed:
         query += "&signature=" + hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(f"{base}{path}?{query}", headers=headers)
+    req = urllib.request.Request(f"{base}{path}?{query}", headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         return json.loads(resp.read())
+
+
+def _binance_error_code(exc: urllib.error.HTTPError) -> int | None:
+    try:
+        payload = json.loads(exc.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    code = payload.get("code") if isinstance(payload, dict) else None
+    return int(code) if isinstance(code, int) else None
 
 
 def _history(path: str, params: dict, start: datetime, env: str, timeout: float, limit: int = 1000):
@@ -176,8 +194,22 @@ def fetch_account_margin(
     return None
 
 
-def query_order(symbol: str, coid: str, env: str) -> dict:
-    return _get("/fapi/v1/order", {"symbol": symbol, "origClientOrderId": coid}, env, 5)
+def query_order(symbol: str, coid: str, env: str) -> dict | None:
+    try:
+        return _get("/fapi/v1/order", {"symbol": symbol, "origClientOrderId": coid}, env, 5)
+    except urllib.error.HTTPError as exc:
+        if _binance_error_code(exc) == -2013:
+            return None
+        raise
+
+
+def cancel_order_rest(symbol: str, coid: str, env: str) -> dict | None:
+    try:
+        return _get("/fapi/v1/order", {"symbol": symbol, "origClientOrderId": coid}, env, 5, method="DELETE")
+    except urllib.error.HTTPError as exc:
+        if _binance_error_code(exc) in (-2011, -2013):
+            return None
+        raise
 
 
 def fetch_position_risk(symbol: str, env: str, timeout: float) -> dict[str, Decimal]:

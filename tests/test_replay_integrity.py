@@ -202,3 +202,12 @@ def test_cli_exports_identifiable_executions_and_flags_funding(bars, config, tmp
     assert len({row["execution_id"] for row in rows}) == metrics["fills"]
     for row in rows:
         assert D(row["fee"]) == D(row["price"]) * D(row["qty"]) * D("0.00015")
+
+
+def test_btc_denominated_benchmark_uses_final_equity():
+    from apg.backtest.metrics import btc_denominated_benchmark
+
+    # Initial 1000 @ BTC 100 (10 BTC), final 1100 @ BTC 120 (9.1667 BTC) -> -8.3333%
+    assert btc_denominated_benchmark(1000.0, 1100.0, 100.0, 120.0) == pytest.approx((1100.0 / 120.0) / 10.0 - 1.0)
+    # Changing final equity must change BTC-denominated return
+    assert btc_denominated_benchmark(1000.0, 900.0, 100.0, 120.0) == pytest.approx((900.0 / 120.0) / 10.0 - 1.0)
