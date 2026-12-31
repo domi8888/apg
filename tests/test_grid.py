@@ -194,3 +194,58 @@ def test_actual_bid_respects_minimum_and_fixed_qty_is_never_increased():
             Decimal("0"), Decimal("0"), Decimal("0"), 0, 1, 1, cfg, inst,
         )
         assert result.levels == []
+
+
+def test_low_inv_boost_step_and_cutoff():
+    inst = InstrumentConfig(step_size=Decimal("0.001"), min_qty=Decimal("0.001"), min_notional=Decimal("50"))
+    cfg = GridConfig(
+        fixed_qty=Decimal("0.002"),
+        w_grid_max=1.0,
+        inventory_decay=False,
+        low_inv_boost_max_util=0.15,
+        low_inv_boost_mult=2.0,
+        low_inv_boost_taper=False,
+    )
+    # Below threshold -> 2x (0.004)
+    res_low = calculate_grid(
+        Decimal("70000"), Decimal("70000"), Decimal("140"), Decimal("8000"),
+        Decimal("0"), Decimal("0"), Decimal("0"), 0.05, 1.0, 1.0, cfg, inst,
+    )
+    assert res_low.levels and res_low.levels[0].qty == Decimal("0.004")
+
+    # At or above threshold -> back to 1x (0.002)
+    res_hi = calculate_grid(
+        Decimal("70000"), Decimal("70000"), Decimal("140"), Decimal("8000"),
+        Decimal("0.02"), Decimal("0"), Decimal("0"), 0.15, 1.0, 1.0, cfg, inst,
+    )
+    assert res_hi.levels and res_hi.levels[0].qty == Decimal("0.002")
+
+
+def test_low_inv_boost_taper():
+    inst = InstrumentConfig(step_size=Decimal("0.001"), min_qty=Decimal("0.001"), min_notional=Decimal("50"))
+    cfg = GridConfig(
+        fixed_qty=Decimal("0.002"),
+        w_grid_max=1.0,
+        inventory_decay=False,
+        low_inv_boost_max_util=0.20,
+        low_inv_boost_mult=2.0,
+        low_inv_boost_taper=True,
+    )
+    # inv=0.0 -> 2.0x = 0.004
+    r0 = calculate_grid(
+        Decimal("70000"), Decimal("70000"), Decimal("140"), Decimal("8000"),
+        Decimal("0"), Decimal("0"), Decimal("0"), 0.0, 1.0, 1.0, cfg, inst,
+    )
+    assert r0.levels[0].qty == Decimal("0.004")
+    # inv=0.10 -> midpoint 1.5x = 0.003
+    r_mid = calculate_grid(
+        Decimal("70000"), Decimal("70000"), Decimal("140"), Decimal("8000"),
+        Decimal("0.01"), Decimal("0"), Decimal("0"), 0.10, 1.0, 1.0, cfg, inst,
+    )
+    assert r_mid.levels[0].qty == Decimal("0.003")
+    # inv=0.15 -> 1.25x = 0.0025 -> quantize_down to 0.002
+    r_hi = calculate_grid(
+        Decimal("70000"), Decimal("70000"), Decimal("140"), Decimal("8000"),
+        Decimal("0.015"), Decimal("0"), Decimal("0"), 0.15, 1.0, 1.0, cfg, inst,
+    )
+    assert r_hi.levels[0].qty == Decimal("0.002")

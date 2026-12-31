@@ -117,6 +117,11 @@ class GridConfig(BaseModel):
     dynamic_d_bear_Bonus: float = 0.020
     # 固定每档数量（BTC）；设置后忽略风险预算公式的 q_notional 定量，只保留总预算约束
     fixed_qty: Decimal | None = None
+    # 极低库存轻度加速（倒金字塔）：当库存利用率 I < low_inv_boost_max_util 时手数乘 low_inv_boost_mult，突破立即切回 1x
+    low_inv_boost_max_util: float = 0.0
+    low_inv_boost_mult: float = 1.0
+    # True 时在 [0, low_inv_boost_max_util) 内由 low_inv_boost_mult 线性衰减到 1.0；False 为阶跃切换
+    low_inv_boost_taper: bool = False
     w_grid_max: float = 2.0
     stress_drawdown: float = 0.15
     # 结构下沿跌幅：设置后 grid_bottom = anchor * (1 - grid_bottom_drawdown)，避免动态 delta 缩小时误触风控
@@ -522,6 +527,10 @@ class APGConfig(BaseModel):
                 raise ValueError("grid.vol_depth_min/max invalid")
             if self.grid.vol_depth_mult <= 0.0:
                 raise ValueError("grid.vol_depth_mult must be > 0")
+        if not (0.0 <= self.grid.low_inv_boost_max_util <= 1.0):
+            raise ValueError("grid.low_inv_boost_max_util must be in [0, 1]")
+        if self.grid.low_inv_boost_mult < 1.0:
+            raise ValueError("grid.low_inv_boost_mult must be >= 1.0")
         if not (0 < self.fill_rate.c_min <= 1.0 <= self.fill_rate.c_max):
             raise ValueError("fill_rate requires c_min <= 1 <= c_max")
         if self.risk.warning_inventory_utilization > self.risk.high_risk_inventory_utilization:

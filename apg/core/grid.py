@@ -155,6 +155,19 @@ def calculate_grid(
         inv_factor_f = max(0.0, 1.0 - inv ** config.beta)
     inv_factor = _cached_dec(_cache, inv_factor_f) if (inv_factor_f == 1.0 or inv_factor_f == 0.0) else to_decimal(inv_factor_f)
 
+    low_inv_boost_f = 1.0
+    if (
+        config.low_inv_boost_max_util > 0.0
+        and config.low_inv_boost_mult > 1.0
+        and inv < config.low_inv_boost_max_util
+    ):
+        if config.low_inv_boost_taper:
+            low_inv_boost_f = 1.0 + (config.low_inv_boost_mult - 1.0) * (
+                1.0 - inv / config.low_inv_boost_max_util
+            )
+        else:
+            low_inv_boost_f = config.low_inv_boost_mult
+
     position_notional = position_cost if (position_cost is not None and config.budget_uses_realized_equity) else (position_qty * price)
     remaining_budget = max(Decimal("0"), budget - position_notional - open_buy_notional)
 
@@ -175,6 +188,7 @@ def calculate_grid(
         qty_raw = (
             qty_base
             * inv_factor
+            * _cached_dec(_cache, low_inv_boost_f)
             * _cached_dec(_cache, max(0.0, regime_buy_factor))
             * _cached_dec(_cache, max(0.0, risk_buy_factor))
         )
@@ -183,8 +197,12 @@ def calculate_grid(
         qty = quantize_down(qty_raw, step)
         if config.fixed_qty is not None:
             # 固定数量模式：小单无法再按库存因子细分（0.002 会被取整成 0.001），
-            # 库存控制交给风险预算上限；只按状态机/风控买入因子缩放
-            factor = _cached_dec(_cache, max(0.0, regime_buy_factor)) * _cached_dec(_cache, max(0.0, risk_buy_factor))
+            # 库存控制交给风险预算上限；只按状态机/风控买入因子及低库存加速倍数缩放
+            factor = (
+                _cached_dec(_cache, max(0.0, regime_buy_factor))
+                * _cached_dec(_cache, max(0.0, risk_buy_factor))
+                * _cached_dec(_cache, low_inv_boost_f)
+            )
             qty = quantize_down(_cached_dec(_cache, config.fixed_qty) * factor, step)
         if (
             config.min_order_notional_floor
@@ -229,6 +247,7 @@ def calculate_grid(
 
     buy_scale_f = (
         inv_factor_f
+        * low_inv_boost_f
         * max(0.0, regime_buy_factor)
         * max(0.0, risk_buy_factor)
     )

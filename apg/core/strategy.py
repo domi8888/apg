@@ -1593,7 +1593,8 @@ class StrategyCore:
                     if float(detached_notional / budget_ref) > gcfg.detach_pool_throttle_util:
                         detach_throttle_factor = gcfg.detach_pool_throttle_mult
             eff_buy_factor = buy_factor * detach_throttle_factor
-            need_inv = gcfg.inventory_decay or ecfg.skew_enabled or gcfg.bear_guard_enabled
+            low_inv_boost_on = gcfg.low_inv_boost_max_util > 0.0 and gcfg.low_inv_boost_mult > 1.0
+            need_inv = gcfg.inventory_decay or ecfg.skew_enabled or gcfg.bear_guard_enabled or low_inv_boost_on
             inv_util = self._inventory_utilization(self.last_ref_price) if need_inv else 0.0
             if gcfg.bear_guard_enabled and self._bear_guard_severity > 0.0:
                 bg_scale = 1.0 - self._bear_guard_severity * (1.0 - gcfg.bear_guard_min_buy_factor)
@@ -1658,6 +1659,9 @@ class StrategyCore:
                 gcfg.grid_bottom_drawdown,
                 gcfg.inventory_decay,
                 gcfg.beta,
+                gcfg.low_inv_boost_max_util,
+                gcfg.low_inv_boost_mult,
+                gcfg.low_inv_boost_taper,
                 gcfg.budget_uses_realized_equity,
                 gcfg.max_single_order_notional_frac,
                 gcfg.cumulative_quantization,
@@ -1714,8 +1718,21 @@ class StrategyCore:
                         inv_fac_f = max(0.0, 1.0 - inv_c ** gcfg.beta)
                     else:
                         inv_fac_f = 1.0
+                    low_inv_boost_f = 1.0
+                    if (
+                        gcfg.low_inv_boost_max_util > 0.0
+                        and gcfg.low_inv_boost_mult > 1.0
+                        and inv_util < gcfg.low_inv_boost_max_util
+                    ):
+                        if gcfg.low_inv_boost_taper:
+                            low_inv_boost_f = 1.0 + (gcfg.low_inv_boost_mult - 1.0) * (
+                                1.0 - inv_util / gcfg.low_inv_boost_max_util
+                            )
+                        else:
+                            low_inv_boost_f = gcfg.low_inv_boost_mult
                     buy_scale_f = (
                         inv_fac_f
+                        * low_inv_boost_f
                         * max(0.0, self.regime_engine.buy_factor(self.current_regime))
                         * max(0.0, eff_buy_factor)
                     )
